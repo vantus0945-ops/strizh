@@ -10,6 +10,8 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::RefCell;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const GREEN: u32 = 0x7fd18b;
@@ -47,6 +49,7 @@ pub struct Show {
     pub who: usize,
     pub item: usize,
     pub video: i64,
+    pub since: Instant,
 }
 
 #[derive(Default)]
@@ -75,6 +78,9 @@ pub struct Pages {
     pub show: Option<Show>,
     pub hits: Vec<(i64, Msg)>,
     pub far: bool,
+    /// Pictures of people who have no chat in the list.
+    pub faces: HashMap<i64, PathBuf>,
+    pub asked: RefCell<HashSet<i64>>,
 }
 
 pub fn now() -> i64 {
@@ -154,6 +160,19 @@ pub fn only_emoji(text: &str) -> bool {
 impl Strizh {
     pub fn chat(&self, id: i64) -> Option<&Chat> {
         self.chats.iter().find(|c| c.id == id)
+    }
+
+    /// Somebody to draw: from the list of chats, or only a name and a picture.
+    pub fn face(&self, id: i64, name: &str) -> Chat {
+        if let Some(c) = self.chat(id) {
+            return c.clone();
+        }
+        let mut c = crate::demo::nobody(id, name);
+        c.avatar = self.p.faces.get(&id).cloned();
+        if id != 0 && c.avatar.is_none() && self.p.asked.borrow_mut().insert(id) {
+            self.cmd(Cmd::Avatar(id));
+        }
+        c
     }
 
     // -------------------------------------------------------------- links
@@ -834,11 +853,11 @@ impl Strizh {
                         })),
                 )
             })
-            .child(div().mt_2().border_t_1().border_color(rgb(LINE)).px_2().py_2().flex().flex_wrap().gap_1().children(tabs.into_iter().map(|(tab, name)| {
+            .child(div().mt_2().border_t_1().border_color(rgb(LINE)).px_1().py_2().flex().justify_between().children(tabs.into_iter().map(|(tab, name)| {
                 let on = self.p.tab == tab;
                 div()
                     .id(name)
-                    .px_2()
+                    .px(px(6.))
                     .py_1()
                     .rounded_md()
                     .text_xs()
@@ -856,13 +875,11 @@ impl Strizh {
         let Some(tab) = self.p.tab else {
             return div()
                 .children(p.people.iter().map(|one| {
-                    let known = self.chat(one.id).cloned();
-                    let face = known.clone().unwrap_or_else(|| {
-                        let mut c = crate::demo::nobody(one.id, &one.name);
-                        c.seen = one.seen;
-                        c
-                    });
-                    let seen = known.as_ref().map_or(one.seen, |c| c.seen);
+                    let mut face = self.face(one.id, &one.name);
+                    if face.seen == Seen::Unknown {
+                        face.seen = one.seen;
+                    }
+                    let seen = face.seen;
                     let open = face.clone();
                     div()
                         .id(("person", one.id as u64))
@@ -1119,7 +1136,7 @@ impl Strizh {
             .stories
             .iter()
             .map(|s| {
-                let chat = self.chat(s.chat).cloned().unwrap_or_else(|| crate::demo::nobody(s.chat, &s.name));
+                let chat = self.face(s.chat, &s.name);
                 (chat, s.name.clone(), s.items.iter().any(|m| m.id > s.read))
             })
             .collect();
@@ -1154,9 +1171,26 @@ impl Strizh {
             s.read = id;
             self.cmd(Cmd::StorySeen { chat, id });
         }
-        self.p.show = Some(Show { who, item, video: file.as_ref().map_or(0, |f| f.id) });
-        if let Some(f) = file {
-            self.open_file(&f, window, cx);
+        self.p.show = Some(Show { who, item, video: file.as_ref().map_or(0, |f| f.id), since: Instant::now() });
+        match file {
+            Some(f) => self.open_file(&f, window, cx), // the next one comes when the video ends
+            None => cx
+                .spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(6)).await;
+                        let wait = this.update_in(cx, |this, window, cx| {
+                            let same = this.p.show.as_ref().is_some_and(|s| (s.who, s.item) == (who, item) && s.since.elapsed() >= Duration::from_secs(6));
+                            if same && this.active {
+                                this.step_story(false, window, cx);
+                            }
+                            same && !this.active
+                        });
+                        if !wait.unwrap_or(false) {
+                            break;
+                        }
+                    }
+                })
+                .detach(),
         }
         cx.notify();
     }
@@ -1169,7 +1203,7 @@ impl Strizh {
         cx.notify();
     }
 
-    fn step_story(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn step_story(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(show) = &self.p.show else { return };
         let (who, item) = (show.who, show.item);
         let next = match back {

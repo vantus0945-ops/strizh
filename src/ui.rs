@@ -560,6 +560,9 @@ impl Strizh {
                 for c in self.chats.iter_mut().chain(&mut self.found).filter(|c| c.id == chat) {
                     c.avatar = Some(path.clone());
                 }
+                if self.chat(chat).is_none() {
+                    self.p.faces.insert(chat, path);
+                }
                 self.dirty = true;
             }
             Event::File { id, ok } => self.file_arrived(id, ok, window, cx),
@@ -789,7 +792,7 @@ impl Strizh {
         self.open = Some(id);
         let old = std::mem::take(&mut self.p);
         // These do not belong to one chat.
-        self.p = Pages { typing: old.typing, stories: old.stories, hits: old.hits, answer: old.answer, ..Default::default() };
+        self.p = Pages { typing: old.typing, stories: old.stories, hits: old.hits, answer: old.answer, faces: old.faces, asked: old.asked, ..Default::default() };
         self.reply = None;
         // A few recent conversations stay in memory, the rest are read from disk again.
         if self.convs.len() > 12 {
@@ -989,9 +992,16 @@ impl Strizh {
         }
         cx.spawn_in(window, async move |_, cx| {
             use std::io::Write;
+            cx.background_executor().timer(Duration::from_millis(900)).await; // the chats are there by then
             for frame in 0.. {
-                cx.background_executor().timer(Duration::from_millis(60)).await;
-                let Ok(Ok(image)) = cx.update(|window, _| window.render_to_image()) else { continue };
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                // A window that nobody sees is not drawn by itself.
+                let Ok(Ok(image)) = cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.render_to_image()
+                }) else {
+                    continue;
+                };
                 if frame == 0 {
                     eprintln!("{}x{}", image.width(), image.height());
                 }
@@ -1019,6 +1029,12 @@ impl Strizh {
                     wait(cx, 25).await;
                 }
                 wait(cx, 500).await;
+                if chat == 4 {
+                    for _ in 0..2 {
+                        let _ = this.update(cx, |this, cx| this.toggle_profile(cx));
+                        wait(cx, 1100).await;
+                    }
+                }
             }
             let text = "Пишу из Strizh, он на Rust 🦀";
             for (ix, c) in text.char_indices() {
@@ -1052,7 +1068,7 @@ impl Strizh {
                 }
             }
             wait(cx, 1000).await;
-            for (step, name) in ["round", "media", "album", "emoji", "stickers", "gifs", "attached", "viewer", "end", "menu", "reacted", "camera", "full-menu", "picker", "comment", "forwarded", "edit", "edited", "delete", "folder", "extras", "extras-end", "voted", "profile", "people", "files", "search", "past", "back", "choose", "chat-menu", "ask", "new-folder", "new-group", "story", "story-video", "found", "narrow"].into_iter().enumerate() {
+            for (step, name) in ["round", "media", "album", "emoji", "stickers", "gifs", "attached", "viewer", "end", "menu", "reacted", "camera", "full-menu", "picker", "comment", "forwarded", "edit", "edited", "delete", "folder", "extras", "extras-end", "voted", "profile", "people", "files", "search", "past", "back", "choose", "chat-menu", "ask", "new-folder", "new-group", "story", "story-video", "found", "narrow", "story-next"].into_iter().enumerate() {
                 if step < std::env::var("STRIZH_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0) || step > std::env::var("STRIZH_TO").ok().and_then(|n| n.parse().ok()).unwrap_or(99) {
                     continue;
                 }
@@ -1159,6 +1175,7 @@ impl Strizh {
                             this.show_story(0, 0, window, cx);
                         }
                         35 => this.show_story(1, 0, window, cx),
+                        38 => this.show_story(0, 0, window, cx),
                         36 => {
                             this.close_story(window, cx);
                             this.search.update(cx, |s, cx| s.set_value("палатку", window, cx));
@@ -1198,10 +1215,10 @@ impl Strizh {
                     31 => click(window, cx, MouseButton::Left, 700., 20.),
                     _ => {}
                 });
-                wait(cx, 600).await;
+                wait(cx, if step == 38 { 7000 } else { 600 }).await; // a picture stays for six seconds
                 let _ = this.update(cx, |this, _| {
                     let playing: Vec<_> = this.x.videos.iter().map(|(id, v)| (*id, v.frame.is_some())).collect();
-                    eprintln!("{name}: videos {playing:?}, sound {:?}", this.x.sound.as_ref().map(|(s, _)| s.progress()));
+                    eprintln!("{name}: story {:?}, videos {playing:?}, sound {:?}", this.p.show.as_ref().map(|s| (s.who, s.item)), this.x.sound.as_ref().map(|(s, _)| s.progress()));
                 });
                 if let Ok(Ok(image)) = cx.update(|window, _| window.render_to_image()) {
                     let _ = image.save(dir.join(format!("{step}-{name}.png")));
@@ -1552,7 +1569,7 @@ impl Strizh {
         let pinned = self.p.pins.iter().any(|p| p.id == id);
         // In groups there is a face next to the last words of each person.
         let face = (chat.kind == Kind::Group && !m.out).then(|| {
-            first.then(|| self.chat(m.sender_id).cloned().unwrap_or_else(|| crate::demo::nobody(m.sender_id, m.sender.as_deref().unwrap_or(""))))
+            first.then(|| self.face(m.sender_id, m.sender.as_deref().unwrap_or("")))
         });
         let who = m.sender_id;
 
@@ -1829,14 +1846,14 @@ impl Render for Strizh {
             .when_some(self.p.ask.clone(), |d, ask| d.child(self.question(ask, cx)))
             .when_some(self.p.answer.clone(), |d, text| {
                 d.child(
-                    div().absolute().bottom(px(80.)).left_0().right_0().flex().justify_center().child(
+                    div().absolute().top(px(66.)).left(px(if ready { 320. } else { 0. })).right_0().flex().justify_center().child(
                         div().max_w(px(460.)).px_4().py_2().rounded_lg().bg(rgb(BUBBLE)).border_1().border_color(rgb(LINE)).text_sm().child(text),
                     ),
                 )
             })
             .when_some(self.error.clone(), |d, text| {
                 d.child(
-                    div().absolute().bottom(px(80.)).left_0().right_0().flex().justify_center().child(
+                    div().absolute().top(px(66.)).left(px(if ready { 320. } else { 0. })).right_0().flex().justify_center().child(
                         div().max_w(px(460.)).px_4().py_2().rounded_lg().bg(rgb(0x3b2a33)).border_1().border_color(rgb(0x6b4250)).text_sm().child(text),
                     ),
                 )

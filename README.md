@@ -13,11 +13,11 @@ A small, fast chat client for the Telegram network. macOS, written from scratch 
 | MacBook Air, 1000 invented chats | |
 |---|---|
 | First picture after launch | 0.14 s (0.8 s the very first time) |
-| Memory | 47–66 MB |
+| Memory | 45–66 MB |
 | Processor when idle | 0% |
-| Size of the app | 30 MB |
+| Size of the app | 32 MB |
 
-With a real account of 183 chats it took 79–85 MB shortly after sign-in.
+With a real account of 222 chats it takes about 70 MB shortly after launch.
 
 **Works:** sign-in with a code and a password, chats, conversations, sending text, photos, files, stickers, GIFs and voice messages, recording round messages, playing video, reactions, notifications, forwarding, editing, deleting, pinning and selecting messages, folders and their editing, archive, albums, replies, links and previews, read marks, profiles with members and shared media, statuses and "typing", drafts, animated stickers, stories (watching), polls, bot buttons, new groups, search in one chat and in all of them. Chats you have already loaded are shown at launch before the network answers.
 

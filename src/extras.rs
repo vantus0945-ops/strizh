@@ -165,7 +165,11 @@ impl Strizh {
             }
         }
         for id in gone {
+            let story = self.p.show.as_ref().is_some_and(|s| s.video == id);
             self.stop_video(id, window, cx);
+            if story {
+                self.step_story(false, window, cx);
+            }
         }
         let mut old = vec![];
         self.x.motions.retain(|_, m| {

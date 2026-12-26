@@ -310,6 +310,7 @@ impl Net {
             if let Ok(Some(reference)) = who.user.to_ref().await {
                 self.known.lock().unwrap().refs.entry(id).or_insert(reference);
             }
+            self.face(id, &Peer::User(who.user.clone()));
             p.people.push(Person { id, name: who.user.full_name(), role: role.into(), seen: seen(who.user.status()) });
         }
         if p.count.is_none() {
@@ -463,6 +464,10 @@ impl Net {
             {
                 self.known.lock().unwrap().refs.entry(u.id).or_insert(PeerRef { id, auth: PeerAuth::from_hash(auth) });
             }
+        }
+        let users = all.users.iter().map(|u| Peer::User(grammers_client::peer::User::from_raw(&self.client, u.clone())));
+        for peer in users.chain(all.chats.iter().map(|c| Peer::from_raw(&self.client, c.clone()))) {
+            self.face(peer.id().bot_api_dialog_id_unchecked(), &peer);
         }
         let names: HashMap<i64, String> = all
             .users

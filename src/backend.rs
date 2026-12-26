@@ -149,6 +149,8 @@ pub enum Event {
 struct Known {
     refs: HashMap<i64, PeerRef>,
     avatars: HashMap<i64, ChatPhoto>,
+    /// People with a picture whose chats are not in the list.
+    faces: HashMap<i64, Peer>,
     photos: HashMap<i64, PhotoSize>,
     docs: HashMap<i64, Document>,
     thumbs: HashMap<i64, PhotoSize>,
@@ -409,6 +411,18 @@ impl Net {
         chat
     }
 
+    fn face(&self, id: i64, peer: &Peer) {
+        let pictured = match peer {
+            Peer::User(u) => u.photo().is_some(),
+            Peer::Group(g) => g.photo().is_some(),
+            Peer::Channel(c) => c.photo().is_some(),
+            _ => false,
+        };
+        if pictured {
+            self.known.lock().unwrap().faces.entry(id).or_insert_with(|| peer.clone());
+        }
+    }
+
     fn avatar_path(&self, photo: &ChatPhoto) -> Option<PathBuf> {
         match photo.to_raw_input_location()? {
             tl::enums::InputFileLocation::InputPeerPhotoFileLocation(l) => Some(self.store.media(&format!("a{}.jpg", l.photo_id))),
@@ -458,7 +472,9 @@ impl Net {
                 Peer::User(u) => u.first_name().unwrap_or_default().to_string(),
                 p => p.name().unwrap_or_default().to_string(),
             };
-            self.known.lock().unwrap().firsts.insert(id.bot_api_dialog_id_unchecked(), name);
+            let id = id.bot_api_dialog_id_unchecked();
+            self.known.lock().unwrap().firsts.insert(id, name);
+            self.face(id, p);
         }
         let (buttons, keyboard) = raw.and_then(|r| r.reply_markup.as_ref()).map(dialogs::keys).unwrap_or_default();
         let service = m.action().is_some();
@@ -1075,7 +1091,15 @@ impl Net {
                 self.send(Event::Found { query, chats, messages });
             }
             Cmd::Avatar(chat) => {
-                let photo = self.known.lock().unwrap().avatars.get(&chat).cloned();
+                let (mut photo, face) = {
+                    let known = self.known.lock().unwrap();
+                    (known.avatars.get(&chat).cloned(), known.faces.get(&chat).cloned())
+                };
+                if photo.is_none()
+                    && let Some(peer) = face
+                {
+                    photo = peer.photo(false).await.ok().flatten();
+                }
                 if let Some(photo) = photo
                     && let Some(path) = self.avatar_path(&photo)
                     && self.download(&photo, &path).await
