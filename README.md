@@ -19,9 +19,9 @@ A small, fast chat client for the Telegram network. macOS, written from scratch 
 
 With a real account of 183 chats it took 79–85 MB shortly after sign-in.
 
-**Works:** sign-in with a code and a password, chats, conversations, sending text, photos, files, stickers, GIFs and voice messages, playing video, round and voice messages, albums, replies, links, read marks, search. Chats you have already loaded are shown at launch before the network answers.
+**Works:** sign-in with a code and a password, chats, conversations, sending text, photos, files, stickers, GIFs and voice messages, recording round messages, playing video, reactions, notifications, albums, replies, links, read marks, search. Chats you have already loaded are shown at launch before the network answers.
 
-**Not there yet:** notifications, reactions, forwarding, folders, profiles, recording round messages, animated stickers (shown still), stories, calls, secret chats.
+**Not there yet:** forwarding, folders, profiles, animated stickers (shown still), stories, calls, secret chats.
 
 ## Run
 
@@ -54,9 +54,9 @@ Built on [grammers](https://codeberg.org/Lonami/grammers) and [gpui](https://www
 
 Маленький и быстрый клиент сети Telegram для мака, написан с нуля на Rust.
 
-**Работает:** вход по коду и паролю, чаты, переписка, отправка текста, фото, файлов, стикеров, гифок и голосовых, просмотр видео и кружков, альбомы, ответы, ссылки, галочки прочтения, поиск. Уже загруженные чаты видны сразу при запуске, до ответа сети.
+**Работает:** вход по коду и паролю, чаты, переписка, отправка текста, фото, файлов, стикеров, гифок и голосовых, запись кружков, просмотр видео, реакции, уведомления, альбомы, ответы, ссылки, галочки прочтения, поиск. Уже загруженные чаты видны сразу при запуске, до ответа сети.
 
-**Пока нет:** уведомлений, реакций, пересылки, папок, профилей, записи кружков, анимации стикеров (видны неподвижно), сторис, звонков, секретных чатов.
+**Пока нет:** пересылки, папок, профилей, анимации стикеров (видны неподвижно), сторис, звонков, секретных чатов.
 
 Посмотреть без аккаунта, на выдуманных чатах: `cargo run --release -- --demo`. Для своего аккаунта создай приложение на [my.telegram.org](https://my.telegram.org), запиши ключи в `~/Library/Application Support/Strizh/keys.json` (образец выше) и запусти `bash tools/app.sh`.
 

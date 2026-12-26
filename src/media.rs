@@ -12,17 +12,17 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-fn url(path: &Path) -> Retained<NSURL> {
+pub fn url(path: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
 
-fn settings(pairs: &[(&str, f64)]) -> Retained<NSDictionary<NSString, AnyObject>> {
+pub fn settings(pairs: &[(&str, f64)]) -> Retained<NSDictionary<NSString, AnyObject>> {
     let keys: Vec<_> = pairs.iter().map(|(k, _)| NSString::from_str(k)).collect();
     let values: Vec<Retained<AnyObject>> = pairs.iter().map(|(_, v)| NSNumber::new_f64(*v).into()).collect();
     NSDictionary::from_retained_objects(&keys.iter().map(|k| &**k).collect::<Vec<_>>(), &values)
 }
 
-fn seconds(t: CMTime) -> f64 {
+pub fn seconds(t: CMTime) -> f64 {
     if t.timescale > 0 { t.value as f64 / t.timescale as f64 } else { 0. }
 }
 

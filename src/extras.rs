@@ -1,6 +1,7 @@
 //! What surrounds the text: pictures, videos, voice messages, stickers, attachments.
 
-use crate::backend::{Cmd, is_photo};
+use crate::backend::{Cmd, Event, is_photo};
+use crate::camera::{self, Camera};
 use crate::media::{Recorder, Sound, Video, shrink};
 use crate::model::*;
 use crate::ui::*;
@@ -35,6 +36,13 @@ pub struct Extras {
     pub wanted: Option<File>,
     pub recorder: Option<Recorder>,
     pub viewer: Option<PathBuf>,
+    pub camera: Option<Camera>,
+    /// The system is asking whether the camera may be used.
+    waiting: bool,
+    /// Reactions offered in the menu of a message.
+    pub tops: Vec<String>,
+    #[cfg(feature = "tour")]
+    pub pretend: Option<std::sync::Arc<RenderImage>>,
     asked: HashSet<(i64, bool)>,
     ticking: bool,
 }
@@ -151,10 +159,23 @@ impl Strizh {
             r.tick();
             draw = true;
         }
+        if self.x.waiting && beat.is_multiple_of(10) {
+            match camera::allowed(false) {
+                None => {}
+                Some(true) => self.film(cx),
+                Some(false) => self.no_camera(cx),
+            }
+        }
+        if let Some(c) = &mut self.x.camera {
+            if let Some(old) = c.tick() {
+                cx.drop_image(old, Some(window));
+            }
+            draw = true;
+        }
         if draw {
             cx.notify();
         }
-        !self.x.videos.is_empty() || self.x.sound.as_ref().is_some_and(|(_, paused)| !paused) || self.x.recorder.is_some()
+        !self.x.videos.is_empty() || self.x.sound.as_ref().is_some_and(|(_, paused)| !paused) || self.x.recorder.is_some() || self.x.camera.is_some() || self.x.waiting
     }
 
     fn stop_video(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -170,6 +191,7 @@ impl Strizh {
         if let Some(r) = self.x.recorder.take() {
             r.cancel();
         }
+        self.stop_camera(window, cx);
         self.x.attached.clear();
         self.x.asked.clear();
         self.x.wanted = None;
@@ -324,6 +346,142 @@ impl Strizh {
             }
             Err(e) => self.fail(format!("Запись не получилась: {e}"), cx),
         }
+    }
+
+    fn no_camera(&mut self, cx: &mut Context<Self>) {
+        self.x.waiting = false;
+        self.fail("Нет доступа. Включи Strizh в Настройках: Конфиденциальность, Камера и Микрофон".into(), cx);
+    }
+
+    fn start_camera(&mut self, window: &Window, cx: &mut Context<Self>) {
+        for v in self.x.videos.values_mut().filter(|v| !v.looped && !v.paused) {
+            v.toggle();
+        }
+        self.x.sound = None;
+        self.x.panel = None;
+        match camera::allowed(true) {
+            Some(true) => self.film(cx),
+            Some(false) => self.no_camera(cx),
+            None => self.x.waiting = true,
+        }
+        self.animate(window, cx);
+        cx.notify();
+    }
+
+    fn film(&mut self, cx: &mut Context<Self>) {
+        self.x.waiting = false;
+        let path = self.store.media(&format!("round-{}.mov", chrono::Utc::now().timestamp_millis()));
+        match Camera::start(path) {
+            Ok(c) => self.x.camera = Some(c),
+            Err(e) => self.fail(e, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn stop_camera(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.x.waiting = false;
+        if let Some(mut c) = self.x.camera.take() {
+            if let Some(frame) = c.frame.take() {
+                cx.drop_image(frame, Some(window));
+            }
+            c.cancel();
+        }
+        cx.notify();
+    }
+
+    fn send_round(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.x.camera.as_ref().is_none_or(|c| c.seconds() < 1.) {
+            return; // the camera needs a moment to wake up
+        }
+        let mut c = self.x.camera.take().unwrap();
+        if let Some(frame) = c.frame.take() {
+            cx.drop_image(frame, Some(window));
+        }
+        let Some((chat, temp, reply_to)) = self.pending(format!("Кружок {}", clock(c.seconds())), String::new(), cx) else {
+            return c.cancel();
+        };
+        let ready = c.finish();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = ready.await.unwrap_or_else(|_| Err("Запись прервалась".into()));
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(path) => this.cmd(Cmd::Round { chat, temp, path, reply_to }),
+                Err(e) => this.apply(Event::Sent { chat, temp, result: Err(e) }, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn filming(&self) -> Option<(Option<std::sync::Arc<RenderImage>>, f64)> {
+        #[cfg(feature = "tour")]
+        if let Some(frame) = &self.x.pretend {
+            return Some((Some(frame.clone()), 23.));
+        }
+        self.x.camera.as_ref().map(|c| (c.frame.clone(), c.seconds()))
+    }
+
+    /// What the camera sees, over the conversation.
+    pub fn finder(&self, frame: Option<std::sync::Arc<RenderImage>>, secs: f64) -> impl IntoElement + use<> {
+        let done = (secs / camera::LIMIT as f64).min(1.) as f32;
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x0d1118d0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .child(
+                div()
+                    .size(px(300.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgb(BUBBLE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .map(|d| match frame {
+                        Some(f) => d.child(img(f).size_full().rounded_full().object_fit(ObjectFit::Cover)),
+                        None => d.child(div().text_sm().text_color(rgb(DIM)).child("Включаю камеру")),
+                    }),
+            )
+            .child(div().w(px(200.)).h(px(3.)).rounded_full().bg(rgb(LINE)).child(div().h_full().rounded_full().w(relative(done)).bg(rgb(BLUE))))
+    }
+
+    // ----------------------------------------------------------- reactions
+
+    pub fn react(&mut self, id: i32, emoji: String, cx: &mut Context<Self>) {
+        let Some(chat) = self.open.filter(|_| id > 0) else { return };
+        let Some(mut m) = self.find(chat, id) else { return };
+        let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji && r.custom.is_none() && !r.paid);
+        let emoji = (!mine).then_some(emoji);
+        react(&mut m.reactions, emoji.as_deref());
+        self.replace(chat, id, m);
+        self.cmd(Cmd::React { chat, id, emoji });
+        cx.notify();
+    }
+
+    pub fn reactions(&self, id: i32, list: &[Reaction], cx: &mut Context<Self>) -> Div {
+        div().flex().flex_wrap().gap_1().children(list.iter().enumerate().map(|(n, r)| {
+            let emoji = r.emoji.clone();
+            let plain = r.custom.is_none() && !r.paid;
+            div()
+                .id(("reaction", n))
+                .h(px(26.))
+                .px_2()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .bg(if r.mine { rgb(BLUE) } else { rgba(0xffffff1c) })
+                .text_color(rgb(if r.mine { BG } else { TEXT }))
+                .child(div().text_size(px(14.)).child(colored(&r.emoji)))
+                .child(r.count.to_string())
+                // Stars cost real money, so a paid reaction never answers to a click.
+                .when(plain, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.react(id, emoji.clone(), cx))))
+        }))
     }
 
     fn send_known(&mut self, f: &File, cx: &mut Context<Self>) {
@@ -528,6 +686,25 @@ impl Strizh {
                 })))
                 .child(round_button("send-voice", "send").on_click(cx.listener(|this, _, _, cx| this.send_voice(cx))));
         }
+        if self.x.waiting || self.x.camera.is_some() {
+            let text = match &self.x.camera {
+                None => "Разреши доступ к камере и микрофону в окне системы".to_string(),
+                Some(c) if c.seconds() >= camera::LIMIT as f64 - 0.1 => "Минута вышла, можно отправлять".into(),
+                Some(c) => format!("Снимаю кружок {}", clock(c.seconds())),
+            };
+            return div()
+                .p_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_sm()
+                .child(div().size(px(10.)).rounded_full().bg(rgb(RED)))
+                .child(div().flex_1().child(text))
+                .child(round_button("cancel-round", "trash").on_click(cx.listener(|this, _, window, cx| this.stop_camera(window, cx))))
+                .when(self.x.camera.is_some(), |d| {
+                    d.child(round_button("send-round", "send").on_click(cx.listener(|this, _, window, cx| this.send_round(window, cx))))
+                });
+        }
         let voice = empty && self.x.attached.is_empty();
         div().when(!self.x.attached.is_empty(), |d| d.child(self.attachments(cx))).child(
             div()
@@ -541,6 +718,9 @@ impl Strizh {
                     this.x.panel = if this.x.panel.is_some() { None } else { Some(Tab::Emoji) };
                     cx.notify();
                 })))
+                .when(voice, |d| {
+                    d.child(round_button("round", "video").on_click(cx.listener(|this, _, window, cx| this.start_camera(window, cx))))
+                })
                 .child(if voice {
                     round_button("record", "mic").on_click(cx.listener(|this, _, window, cx| this.record(window, cx)))
                 } else {

@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod camera;
 mod demo;
+mod extras;
 mod media;
 mod model;
+mod notify;
 mod store;
-mod extras;
 mod ui;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
@@ -61,6 +63,11 @@ fn main() {
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
+            // The red button only hides the window, so that messages keep coming. ⌘Q quits.
+            window.on_window_should_close(cx, |_, cx| {
+                cx.hide();
+                false
+            });
             cx.new(|cx| {
                 let view = ui::Strizh::new(store, chats, cmds, events, demo, window, cx);
                 #[cfg(feature = "tour")]

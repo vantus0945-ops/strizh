@@ -43,6 +43,7 @@ pub fn message(id: i32, out: bool, text: &str, date: i64) -> Msg {
         file: None,
         reply_to: None,
         album: None,
+        reactions: vec![],
         sending: Sending::No,
     }
 }
@@ -90,6 +91,10 @@ fn gallery(now: i64) -> Vec<Msg> {
     for (n, f) in files.into_iter().enumerate() {
         let mut m = message(5010 + n as i32, n % 2 == 1, "", now - 800 + n as i64 * 60);
         m.file = Some(f);
+        if n % 2 == 0 {
+            let r = |emoji: &str, count, mine| Reaction { emoji: emoji.into(), count, mine, custom: None, paid: false };
+            m.reactions = vec![r("❤", 2, true), r("🔥", 1, false)];
+        }
         all.push(m);
     }
     all
@@ -123,6 +128,12 @@ pub async fn run(store: Store, mut cmds: UnboundedReceiver<Cmd>, events: Unbound
     let now = chrono::Utc::now().timestamp();
     let _ = events.send(Event::Auth(Auth::Ready));
     let _ = events.send(Event::Chats(chats(now)));
+    let later = events.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let message = message(5090, false, "Ты где? Мы уже у входа", chrono::Utc::now().timestamp());
+        let _ = later.send(Event::New { chat: 7, message, info: None, silent: true });
+    });
     let mut next = 5100;
     while let Some(cmd) = cmds.recv().await {
         let _ = match cmd {
@@ -149,6 +160,7 @@ pub async fn run(store: Store, mut cmds: UnboundedReceiver<Cmd>, events: Unbound
                 next += 1;
                 events.send(Event::Sent { chat, temp, result: Ok(message(next, true, &text, chrono::Utc::now().timestamp())) })
             }
+            Cmd::Tops => events.send(Event::Tops(["👍", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "😢", "🎉", "🙏"].map(String::from).to_vec())),
             _ => Ok(()),
         };
     }

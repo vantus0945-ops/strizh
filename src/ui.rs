@@ -3,6 +3,7 @@
 use crate::backend::{Auth, Cmd, Event};
 use crate::extras::{Extras, fit};
 use crate::model::{Style, *};
+use crate::notify::Notifier;
 use crate::store::Store;
 use chrono::{Datelike, Local, TimeZone};
 use gpui_kit::component::{Disableable, Theme};
@@ -45,6 +46,7 @@ pub fn bind(cx: &mut App) {
     theme.tokens.button_primary_active = over.into();
     theme.button_primary_foreground = rgb(TEXT).into();
     theme.ring = over;
+    theme.popover = rgb(SIDE).into();
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-f", Find, None),
@@ -82,6 +84,8 @@ pub struct Strizh {
     demo: bool,
     dirty: bool,
     pub x: Extras,
+    notifier: Notifier,
+    badge: i32,
     _subs: Vec<Subscription>,
 }
 
@@ -138,6 +142,20 @@ impl Strizh {
             }
         })
         .detach();
+        let (clicks, mut clicked) = tokio::sync::mpsc::unbounded_channel();
+        let notifier = Notifier::new(clicks, demo);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(id) = clicked.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    cx.activate(true);
+                    window.activate_window();
+                    if let Some(chat) = this.chats.iter().find(|c| c.id == id).cloned() {
+                        this.open_chat(chat, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
@@ -170,6 +188,8 @@ impl Strizh {
             demo,
             dirty: false,
             x: Extras::default(),
+            notifier,
+            badge: 0,
             _subs: subs,
         }
     }
@@ -198,7 +218,7 @@ impl Strizh {
 
     // ------------------------------------------------------------- events
 
-    fn apply(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn apply(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Auth(auth) => {
                 self.busy = false;
@@ -222,6 +242,9 @@ impl Strizh {
                 {
                     self.cmd(Cmd::Open(id));
                 }
+                if auth == Auth::Ready {
+                    self.cmd(Cmd::Tops);
+                }
                 self.auth = auth;
             }
             Event::Chats(chats) => {
@@ -235,7 +258,26 @@ impl Strizh {
                     c.loading = false;
                 }
             }
-            Event::New { chat, message, info } => self.new_message(chat, message, info, cx),
+            Event::New { chat, message, info, silent } => self.new_message(chat, message, info, silent, cx),
+            Event::Reactions { chat, id, mut reactions, min } => {
+                if let Some(mut m) = self.find(chat, id) {
+                    if min {
+                        for r in &mut reactions {
+                            r.mine = m.reactions.iter().any(|o| o.mine && o.emoji == r.emoji && o.custom == r.custom && o.paid == r.paid);
+                        }
+                    }
+                    m.reactions = reactions;
+                    self.replace(chat, id, m);
+                    self.dirty = true;
+                }
+            }
+            Event::Tops(tops) => self.x.tops = tops,
+            Event::Muted { chat, muted } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                    c.muted = muted;
+                    self.dirty = true;
+                }
+            }
             Event::Edited { chat, message } => {
                 if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat)
                     && c.last.as_ref().is_some_and(|l| l.id == message.id)
@@ -256,6 +298,9 @@ impl Strizh {
                 if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
                     c.unread = unread;
                     self.dirty = true;
+                    if unread == 0 {
+                        self.notifier.clear(chat);
+                    }
                 }
             }
             Event::Sent { chat, temp, result } => match result {
@@ -359,7 +404,7 @@ impl Strizh {
         }
     }
 
-    fn new_message(&mut self, chat: i64, message: Msg, info: Option<Chat>, cx: &mut Context<Self>) {
+    fn new_message(&mut self, chat: i64, message: Msg, info: Option<Chat>, silent: bool, cx: &mut Context<Self>) {
         let seen = self.open == Some(chat) && self.active;
         match self.chats.iter_mut().find(|c| c.id == chat) {
             Some(c) => {
@@ -379,6 +424,15 @@ impl Strizh {
                 }
             }
         }
+        // After sleep old messages come in a heap: only fresh ones are worth a notification.
+        let fresh = chrono::Utc::now().timestamp() - message.date < 120;
+        if !message.out
+            && !seen
+            && fresh
+            && let Some(c) = self.chats.iter().find(|c| c.id == chat && !c.muted && !c.me)
+        {
+            self.notifier.show(chat, &c.name, &preview(c, &message), !silent);
+        }
         if let Some(conv) = self.convs.get_mut(&chat)
             && conv.messages.iter().all(|m| m.id != message.id)
         {
@@ -396,7 +450,11 @@ impl Strizh {
         cx.notify();
     }
 
-    fn replace(&mut self, chat: i64, id: i32, message: Msg) {
+    pub fn find(&self, chat: i64, id: i32) -> Option<Msg> {
+        self.convs.get(&chat)?.messages.iter().find(|m| m.id == id).cloned()
+    }
+
+    pub fn replace(&mut self, chat: i64, id: i32, message: Msg) {
         if let Some(conv) = self.convs.get_mut(&chat)
             && let Some(ix) = conv.messages.iter().position(|m| m.id == id)
         {
@@ -452,6 +510,7 @@ impl Strizh {
         {
             c.unread = 0;
             self.dirty = true;
+            self.notifier.clear(id);
             self.cmd(Cmd::Read(id));
         }
     }
@@ -583,7 +642,9 @@ impl Strizh {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.x.viewer.take().is_some() || self.x.panel.take().is_some() {
+        if self.x.camera.is_some() {
+            self.stop_camera(window, cx);
+        } else if self.x.viewer.take().is_some() || self.x.panel.take().is_some() {
             // one step at a time
         } else if self.reply.take().is_none() {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -664,7 +725,7 @@ impl Strizh {
                 }
             }
             wait(cx, 1000).await;
-            for (step, name) in ["round", "media", "album", "emoji", "stickers", "gifs", "attached", "viewer", "end"].into_iter().enumerate() {
+            for (step, name) in ["round", "media", "album", "emoji", "stickers", "gifs", "attached", "viewer", "end", "menu", "reacted", "camera"].into_iter().enumerate() {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.active = true;
                     let files: Vec<File> = this.open.map(|id| this.convs[&id].messages.iter().filter_map(|m| m.file.clone()).collect()).unwrap_or_default();
@@ -692,6 +753,13 @@ impl Strizh {
                             this.attach(paths, cx);
                         }
                         7 => this.x.viewer = Some(this.store.photo(1)),
+                        9 => this.list.scroll_to(ListOffset { item_ix: 26, offset_in_item: px(0.) }),
+                        10 => {}
+                        11 => {
+                            let bytes = [0xd0, 0x90, 0x60, 0xff].repeat(400 * 400);
+                            let image = image::RgbaImage::from_raw(400, 400, bytes).unwrap();
+                            this.x.pretend = Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(image)])));
+                        }
                         _ => {
                             this.x.viewer = None;
                             this.send_attached("Три файла разом".into(), cx);
@@ -707,7 +775,13 @@ impl Strizh {
                         f.inspect(|f| this.open_file(f, window, cx));
                     });
                 }
-                wait(cx, 1500).await;
+                wait(cx, 200).await;
+                let _ = cx.update(|window, cx| match step {
+                    9 => click(window, cx, MouseButton::Right, 440., 170.),
+                    10 => click(window, cx, MouseButton::Left, 465., 200.),
+                    _ => {}
+                });
+                wait(cx, 600).await;
                 let _ = this.update(cx, |this, _| {
                     let playing: Vec<_> = this.x.videos.iter().map(|(id, v)| (*id, v.frame.is_some())).collect();
                     eprintln!("{name}: videos {playing:?}, sound {:?}", this.x.sound.as_ref().map(|(s, _)| s.progress()));
@@ -885,7 +959,8 @@ impl Strizh {
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().text_sm().text_color(rgb(DIM)).child(text))
                     })
                     .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.message(ix, window, cx))).size_full())
-                    .when_some(self.x.panel.filter(|_| chat.can_write), |d, tab| d.child(self.panel(tab, cx))),
+                    .when_some(self.x.panel.filter(|_| chat.can_write), |d, tab| d.child(self.panel(tab, cx)))
+                    .when_some(self.filming(), |d, (frame, secs)| d.child(self.finder(frame, secs))),
             )
             .when_some(reply, |d, text| {
                 d.child(
@@ -950,6 +1025,8 @@ impl Strizh {
         let foot = format!("{}{time}{state}", if m.edited { "изменено " } else { "" });
         let (id, text, media) = (m.id, words.text.clone(), m.media.clone());
         let shots: Vec<_> = group.iter().map(|m| (m.photo.clone(), m.file.clone())).collect();
+        // In an album they belong to one of the pictures.
+        let liked = group.iter().find(|m| !m.reactions.is_empty()).map_or((m.id, vec![]), |m| (m.id, m.reactions.clone()));
         let failed = m.sending == Sending::Failed;
         let (out, person) = (m.out, PEOPLE[m.sender_id.unsigned_abs() as usize % PEOPLE.len()]);
         let body = (!text.is_empty()).then(|| rich_text(id, &text, &words.styles));
@@ -986,6 +1063,8 @@ impl Strizh {
             }
         };
         let has_picture = picture.is_some();
+        let reactions = (!liked.1.is_empty()).then(|| self.reactions(liked.0, &liked.1, cx));
+        let tops: Vec<String> = if id > 0 { self.x.tops.iter().take(12).cloned().collect() } else { vec![] };
         let this = cx.weak_entity();
         let bubble = div()
             .id(("message", id as u32 as u64))
@@ -1004,9 +1083,35 @@ impl Strizh {
             .children(picture)
             .when_some(media.filter(|_| !has_picture), |d, label| d.child(div().text_color(rgb(BLUE)).child(label)))
             .children(body)
+            .children(reactions)
             .child(div().text_xs().text_color(rgb(if failed { RED } else { DIM })).flex().justify_end().child(foot))
             .context_menu(move |menu, _, _| {
                 let (this, text) = (this.clone(), text.clone());
+                let menu = if tops.is_empty() {
+                    menu
+                } else {
+                    let (this, tops) = (this.clone(), tops.clone());
+                    menu.item(PopupMenuItem::element(move |_, _| {
+                        div().w(px(216.)).py_1().flex().flex_wrap().children(tops.iter().map(|e| {
+                            let (this, emoji) = (this.clone(), e.clone());
+                            div()
+                                .id(SharedString::from(e.clone()))
+                                .size(px(36.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(20.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(MINE)))
+                                .child(colored(e))
+                                .on_click(move |_, _, cx| {
+                                    let _ = this.update(cx, |this, cx| this.react(liked.0, emoji.clone(), cx));
+                                })
+                        }))
+                    }))
+                    .separator()
+                };
                 let menu = menu.item(PopupMenuItem::new("Ответить").on_click(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
                         this.reply = (id > 0).then_some(id);
@@ -1084,6 +1189,11 @@ impl Render for Strizh {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::first_frame(window);
         // Saved chats are shown at once, before the connection is ready.
+        let unread = self.chats.iter().filter(|c| !c.muted).map(|c| c.unread).sum();
+        if self.badge != unread {
+            self.badge = unread;
+            self.notifier.badge(unread);
+        }
         let ready = self.auth == Auth::Ready || (self.auth == Auth::Connecting && !self.chats.is_empty());
         div()
             .size_full()
@@ -1112,6 +1222,15 @@ impl Render for Strizh {
 }
 
 // ----------------------------------------------------------------- helpers
+
+#[cfg(feature = "tour")]
+fn click(window: &mut Window, cx: &mut App, button: MouseButton, x: f32, y: f32) {
+    let (position, modifiers) = (point(px(x), px(y)), Modifiers::default());
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+    window.draw(cx).clear(cx);
+    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }), cx);
+    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+}
 
 pub fn sort(chats: &mut [Chat]) {
     // A stable sort keeps the order of pinned chats that Telegram gave.

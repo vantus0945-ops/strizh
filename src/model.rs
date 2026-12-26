@@ -80,6 +80,40 @@ pub struct File {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: i32,
+    pub mine: bool,
+    /// The number of a custom emoji. These and paid stars are only shown.
+    pub custom: Option<i64>,
+    pub paid: bool,
+}
+
+/// What the message will look like after a click, before Telegram answers. `None` clears.
+pub fn react(reactions: &mut Vec<Reaction>, emoji: Option<&str>) {
+    for r in reactions.iter_mut().filter(|r| r.mine && !r.paid) {
+        r.mine = false;
+        r.count -= 1;
+    }
+    if let Some(emoji) = emoji {
+        match reactions.iter_mut().find(|r| r.emoji == emoji && r.custom.is_none() && !r.paid) {
+            Some(r) => (r.count, r.mine) = (r.count + 1, true),
+            None => reactions.push(Reaction { emoji: emoji.into(), count: 1, mine: true, custom: None, paid: false }),
+        }
+    }
+    reactions.retain(|r| r.count > 0);
+}
+
+/// Old hearts and signs need a hint to be drawn in colour.
+pub fn colored(emoji: &str) -> String {
+    let mut chars = emoji.chars();
+    match (chars.next(), chars.next()) {
+        (Some('\u{2190}'..='\u{2bff}'), None) => format!("{emoji}\u{fe0f}"),
+        _ => emoji.into(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Sending {
     No,
     Pending,
@@ -107,6 +141,8 @@ pub struct Msg {
     /// Pictures sent together share this number.
     #[serde(default)]
     pub album: Option<i64>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
     pub sending: Sending,
 }
 
@@ -192,5 +228,18 @@ mod tests {
         assert_eq!(m.preview(), "Фото, раз два три");
         m.text.clear();
         assert_eq!(m.preview(), "Фото");
+    }
+
+    #[test]
+    fn a_click_moves_my_reaction() {
+        let mut r = vec![];
+        react(&mut r, Some("👍"));
+        r[0].count = 3;
+        react(&mut r, Some("🔥"));
+        assert_eq!(r.iter().map(|r| (r.emoji.as_str(), r.count, r.mine)).collect::<Vec<_>>(), [("👍", 2, false), ("🔥", 1, true)]);
+        react(&mut r, None);
+        assert_eq!(r.len(), 1);
+        assert_eq!(colored("❤"), "❤\u{fe0f}");
+        assert_eq!(colored("👍"), "👍");
     }
 }

@@ -22,7 +22,8 @@ cat > "$app/Contents/Info.plist" <<P
 <key>CFBundleVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Чтобы записывать голосовые сообщения.</string>
+<key>NSMicrophoneUsageDescription</key><string>Чтобы записывать голосовые сообщения и кружки.</string>
+<key>NSCameraUsageDescription</key><string>Чтобы записывать кружки. Камера включается только по кнопке.</string>
 </dict></plist>
 P
 codesign --force --sign - "$app"

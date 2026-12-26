@@ -48,8 +48,13 @@ pub enum Cmd {
     Voice { chat: i64, temp: i32, path: PathBuf, secs: usize, wave: Vec<u8>, reply_to: Option<i32> },
     /// A sticker or a GIF that Telegram already has.
     Known { chat: i64, temp: i32, id: i64, reply_to: Option<i32> },
+    Round { chat: i64, temp: i32, path: PathBuf, reply_to: Option<i32> },
     Stickers,
     Gifs,
+    /// `None` takes the reaction back.
+    React { chat: i64, id: i32, emoji: Option<String> },
+    /// The reactions this person uses most.
+    Tops,
 }
 
 pub enum Event {
@@ -57,7 +62,11 @@ pub enum Event {
     Chats(Vec<Chat>),
     History { chat: i64, messages: Vec<Msg>, older: bool, end: bool },
     HistoryFailed(i64),
-    New { chat: i64, message: Msg, info: Option<Chat> },
+    New { chat: i64, message: Msg, info: Option<Chat>, silent: bool },
+    /// With `min` Telegram does not say which reactions are mine.
+    Reactions { chat: i64, id: i32, reactions: Vec<Reaction>, min: bool },
+    Tops(Vec<String>),
+    Muted { chat: i64, muted: bool },
     Edited { chat: i64, message: Msg },
     /// Outside channels Telegram names only the messages, not the chat.
     Deleted { channel: Option<i64>, ids: Vec<i32> },
@@ -80,6 +89,10 @@ struct Known {
     photos: HashMap<i64, PhotoSize>,
     docs: HashMap<i64, Document>,
     thumbs: HashMap<i64, PhotoSize>,
+    /// Plain emoji that stand for the custom ones.
+    customs: HashMap<i64, String>,
+    /// Whether people, groups and channels without their own settings are silent.
+    quiet: [bool; 3],
 }
 
 #[derive(Clone)]
@@ -241,6 +254,12 @@ impl Net {
     }
 
     async fn dialogs(&self) -> Res<()> {
+        use tl::enums::InputNotifyPeer as P;
+        for (n, peer) in [P::InputNotifyUsers, P::InputNotifyChats, P::InputNotifyBroadcasts].into_iter().enumerate() {
+            if let Ok(s) = self.client.invoke(&tl::functions::account::GetNotifySettings { peer }).await {
+                self.known.lock().unwrap().quiet[n] = muted(&s).unwrap_or(false);
+            }
+        }
         let mut chats = Vec::new();
         let mut iter = self.client.iter_dialogs();
         while let Some(dialog) = iter.next().await? {
@@ -252,8 +271,7 @@ impl Net {
             chat.pinned = raw.pinned;
             chat.unread = raw.unread_count;
             chat.read_out = raw.read_outbox_max_id;
-            let tl::enums::PeerNotifySettings::Settings(notify) = &raw.notify_settings;
-            chat.muted = notify.mute_until.is_some_and(|t| t as i64 > chrono::Utc::now().timestamp());
+            chat.muted = muted(&raw.notify_settings).unwrap_or(chat.muted);
             chat.last = dialog.last_message.as_ref().map(|m| self.message(m));
             chats.push(chat);
             if chats.len() == 100 {
@@ -291,7 +309,7 @@ impl Net {
             kind,
             me,
             pinned: false,
-            muted: false,
+            muted: self.known.lock().unwrap().quiet[quiet_ix(kind)],
             can_write,
             unread: 0,
             read_out: 0,
@@ -364,8 +382,87 @@ impl Net {
             file,
             reply_to: m.reply_to_message_id(),
             album: m.grouped_id(),
+            reactions: match &m.raw {
+                tl::enums::Message::Message(tl::types::Message { reactions: Some(r), .. }) => self.reactions(r).0,
+                _ => vec![],
+            },
             sending: Sending::No,
         }
+    }
+
+    fn reactions(&self, all: &tl::enums::MessageReactions) -> (Vec<Reaction>, bool) {
+        let tl::enums::MessageReactions::Reactions(all) = all;
+        let known = self.known.lock().unwrap();
+        let list = all.results.iter().filter_map(|r| {
+            let tl::enums::ReactionCount::Count(r) = r;
+            let mut one = Reaction { emoji: String::new(), count: r.count, mine: r.chosen_order.is_some(), custom: None, paid: false };
+            match &r.reaction {
+                tl::enums::Reaction::Emoji(e) => one.emoji = e.emoticon.clone(),
+                tl::enums::Reaction::CustomEmoji(c) => {
+                    one.custom = Some(c.document_id);
+                    one.emoji = known.customs.get(&c.document_id).cloned().unwrap_or_default();
+                }
+                tl::enums::Reaction::Paid => (one.emoji, one.paid) = ("⭐".into(), true),
+                tl::enums::Reaction::Empty => return None,
+            }
+            Some(one)
+        });
+        (list.collect(), all.min)
+    }
+
+    /// Custom emoji are pictures; the plain emoji behind each one is enough for a reaction.
+    async fn customs<'a>(&self, lists: impl Iterator<Item = &'a mut Vec<Reaction>>) {
+        let mut empty: Vec<_> = lists.flatten().filter(|r| r.custom.is_some() && r.emoji.is_empty()).collect();
+        let mut ids: Vec<i64> = empty.iter().filter_map(|r| r.custom).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for part in ids.chunks(100) {
+            let request = tl::functions::messages::GetCustomEmojiDocuments { document_id: part.to_vec() };
+            for doc in self.client.invoke(&request).await.unwrap_or_default() {
+                let tl::enums::Document::Document(doc) = doc else { continue };
+                let alt = doc.attributes.iter().find_map(|a| match a {
+                    tl::enums::DocumentAttribute::CustomEmoji(c) => Some(c.alt.clone()),
+                    _ => None,
+                });
+                self.known.lock().unwrap().customs.insert(doc.id, alt.unwrap_or_default());
+            }
+        }
+        let known = self.known.lock().unwrap();
+        for r in &mut empty {
+            r.emoji = r.custom.and_then(|id| known.customs.get(&id)).filter(|e| !e.is_empty()).cloned().unwrap_or("✨".into());
+        }
+    }
+
+    /// Reactions come as updates, both by themselves and as the answer to a request.
+    async fn reacted(&self, update: &tl::enums::Update) {
+        if let tl::enums::Update::MessageReactions(u) = update {
+            let (mut reactions, min) = self.reactions(&u.reactions);
+            self.customs(std::iter::once(&mut reactions)).await;
+            self.send(Event::Reactions { chat: dialog_id(u.peer.clone()), id: u.msg_id, reactions, min });
+        }
+    }
+
+    async fn react(&self, chat: i64, id: i32, emoji: Option<String>) -> Res<()> {
+        let peer = self.peer(chat).ok_or("чат не найден")?;
+        let reaction = emoji.map(|emoticon| tl::types::ReactionEmoji { emoticon }.into()).into_iter().collect();
+        let request =
+            tl::functions::messages::SendReaction { big: false, add_to_recent: true, peer: peer.into(), msg_id: id, reaction: Some(reaction) };
+        let result = self.client.invoke(&request).await;
+        let answer = match &result {
+            Ok(_) => None,
+            // The window has already shown the click, so it needs the truth.
+            Err(_) => self.client.invoke(&tl::functions::messages::GetMessagesReactions { peer: peer.into(), id: vec![id] }).await.ok(),
+        };
+        let updates = match answer.as_ref().or(result.as_ref().ok()) {
+            Some(tl::enums::Updates::Updates(u)) => u.updates.as_slice(),
+            Some(tl::enums::Updates::Combined(u)) => u.updates.as_slice(),
+            _ => &[],
+        };
+        for u in updates {
+            self.reacted(u).await;
+        }
+        result?;
+        Ok(())
     }
 
     fn file(&self, d: &Document) -> Option<File> {
@@ -550,7 +647,7 @@ impl Net {
             None => self.send(Event::Sent { chat, temp, result: Err("Telegram не подтвердил отправку. Проверь чат".into()) }),
         }
         for message in messages {
-            self.send(Event::New { chat, message, info: None });
+            self.send(Event::New { chat, message, info: None, silent: true });
         }
     }
 
@@ -562,10 +659,14 @@ impl Net {
                     (Some(peer), Some(reference)) => Some(self.chat(peer, reference).await),
                     _ => None,
                 };
-                self.send(Event::New { chat, message: self.message(&m), info });
+                let mut message = self.message(&m);
+                self.customs(std::iter::once(&mut message.reactions)).await;
+                self.send(Event::New { chat, message, info, silent: m.silent() });
             }
             Update::MessageEdited(m) => {
-                self.send(Event::Edited { chat: m.peer_id().bot_api_dialog_id_unchecked(), message: self.message(&m) });
+                let mut message = self.message(&m);
+                self.customs(std::iter::once(&mut message.reactions)).await;
+                self.send(Event::Edited { chat: m.peer_id().bot_api_dialog_id_unchecked(), message });
             }
             Update::MessageDeleted(d) => self.send(Event::Deleted {
                 channel: d.channel_id().map(|c| PeerId::channel_unchecked(c).bot_api_dialog_id_unchecked()),
@@ -580,7 +681,15 @@ impl Net {
                 tl::enums::Update::ReadChannelInbox(u) => {
                     self.send(Event::ReadIn { chat: channel_id(u.channel_id), unread: u.still_unread_count })
                 }
-                _ => {}
+                tl::enums::Update::NotifySettings(u) => match u.peer {
+                    tl::enums::NotifyPeer::Peer(p) => {
+                        let chat = dialog_id(p.peer);
+                        // Going back to the common setting is rare; until a restart it counts as sound on.
+                        self.send(Event::Muted { chat, muted: muted(&u.notify_settings).unwrap_or(false) });
+                    }
+                    _ => {}
+                },
+                ref other => self.reacted(other).await,
             },
             _ => {}
         }
@@ -593,6 +702,7 @@ impl Net {
         while let Some(m) = iter.next().await? {
             messages.push(self.message(&m));
         }
+        self.customs(messages.iter_mut().map(|m| &mut m.reactions)).await;
         messages.reverse();
         let end = messages.len() < PAGE;
         Ok((messages, end))
@@ -629,6 +739,34 @@ impl Net {
                 };
                 let _ = tokio::fs::remove_file(path).await;
                 self.sent(chat, temp, result);
+            }
+            Cmd::Round { chat, temp, path, reply_to } => {
+                let (w, h, secs) = crate::media::probe(&path).unwrap_or((0, 0, 0.));
+                let result = match self.client.upload_file(&path).await {
+                    Ok(up) => {
+                        let duration = Duration::from_secs_f64(secs.max(0.));
+                        let round = Attribute::Video { round_message: true, supports_streaming: true, duration, w, h };
+                        self.post(chat, InputMessage::new().reply_to(reply_to).mime_type("video/mp4").document(up).attribute(round)).await
+                    }
+                    Err(e) => Err(e.into()),
+                };
+                let _ = tokio::fs::remove_file(path).await;
+                self.sent(chat, temp, result);
+            }
+            Cmd::React { chat, id, emoji } => {
+                if let Err(e) = self.react(chat, id, emoji).await {
+                    self.send(Event::Error(explain(&e.to_string())));
+                }
+            }
+            Cmd::Tops => {
+                let request = tl::functions::messages::GetTopReactions { limit: 40, hash: 0 };
+                if let Ok(tl::enums::messages::Reactions::Reactions(r)) = self.client.invoke(&request).await {
+                    let plain = r.reactions.into_iter().filter_map(|r| match r {
+                        tl::enums::Reaction::Emoji(e) => Some(e.emoticon),
+                        _ => None,
+                    });
+                    self.send(Event::Tops(plain.collect()));
+                }
             }
             Cmd::Known { chat, temp, id, reply_to } => {
                 let doc = self.known.lock().unwrap().docs.get(&id).cloned();
@@ -728,6 +866,20 @@ impl Net {
             return false;
         }
         tokio::fs::rename(&part, path).await.is_ok()
+    }
+}
+
+/// `None` means that the common setting for this kind of chats decides.
+fn muted(s: &tl::enums::PeerNotifySettings) -> Option<bool> {
+    let tl::enums::PeerNotifySettings::Settings(s) = s;
+    s.mute_until.map(|t| t as i64 > chrono::Utc::now().timestamp())
+}
+
+fn quiet_ix(kind: Kind) -> usize {
+    match kind {
+        Kind::User | Kind::Bot => 0,
+        Kind::Group => 1,
+        Kind::Channel => 2,
     }
 }
 
@@ -837,6 +989,9 @@ fn explain(error: &str) -> String {
         ("MEDIA_CAPTION_TOO_LONG", "Подпись к файлу слишком длинная"),
         ("CHAT_SEND_", "В этом чате такое отправлять нельзя"),
         ("VOICE_MESSAGES_FORBIDDEN", "Этому человеку нельзя отправлять голосовые"),
+        ("REACTION_INVALID", "В этом чате такая реакция не разрешена"),
+        ("REACTIONS_TOO_MANY", "На этом сообщении уже слишком много разных реакций"),
+        ("PREMIUM_ACCOUNT_REQUIRED", "Для этого нужен Telegram Premium"),
         ("PEER_FLOOD", "Telegram ограничил тебе отправку сообщений"),
         ("AUTH_KEY_UNREGISTERED", "Сеанс завершён. Войди заново"),
     ];
