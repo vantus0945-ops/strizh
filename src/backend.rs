@@ -2,7 +2,7 @@
 
 use crate::model::*;
 use crate::store::{Keys, Store};
-use grammers_client::media::{ChatPhoto, Downloadable, Media, PhotoSize};
+use grammers_client::media::{Attribute, ChatPhoto, Document, Downloadable, InputMedia, Media, PhotoSize};
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
@@ -42,6 +42,14 @@ pub enum Cmd {
     Search(String),
     Avatar(i64),
     Photo(i64),
+    Thumb(i64),
+    File(i64),
+    Attach { chat: i64, temp: i32, paths: Vec<PathBuf>, text: String, reply_to: Option<i32> },
+    Voice { chat: i64, temp: i32, path: PathBuf, secs: usize, wave: Vec<u8>, reply_to: Option<i32> },
+    /// A sticker or a GIF that Telegram already has.
+    Known { chat: i64, temp: i32, id: i64, reply_to: Option<i32> },
+    Stickers,
+    Gifs,
 }
 
 pub enum Event {
@@ -58,6 +66,9 @@ pub enum Event {
     Sent { chat: i64, temp: i32, result: Result<Msg, String> },
     Avatar { chat: i64, path: PathBuf },
     PhotoReady,
+    File { id: i64, ok: bool },
+    Stickers(Vec<(String, Vec<File>)>),
+    Gifs(Vec<File>),
     Found { query: String, chats: Vec<Chat> },
     Error(String),
 }
@@ -67,6 +78,8 @@ struct Known {
     refs: HashMap<i64, PeerRef>,
     avatars: HashMap<i64, ChatPhoto>,
     photos: HashMap<i64, PhotoSize>,
+    docs: HashMap<i64, Document>,
+    thumbs: HashMap<i64, PhotoSize>,
 }
 
 #[derive(Clone)]
@@ -303,7 +316,7 @@ impl Net {
 
     fn message(&self, m: &Message) -> Msg {
         let text = m.text().to_string();
-        let mut photo = None;
+        let (mut photo, mut file) = (None, None);
         let media = match m.media() {
             Some(Media::Photo(p)) => {
                 if let Some((size, w, h)) = best_size(&p.thumbs()) {
@@ -312,21 +325,13 @@ impl Net {
                 }
                 Some("Фото".into())
             }
-            Some(Media::Sticker(s)) => Some(format!("{} Стикер", s.emoji()).trim().to_string()),
+            Some(Media::Sticker(s)) => {
+                file = self.file(&s.document);
+                Some(format!("{} Стикер", s.emoji()).trim().to_string())
+            }
             Some(Media::Document(d)) => {
-                let mime = d.mime_type().unwrap_or_default();
-                let time = d.duration().map(|t| format!(" {}:{:02}", t as i64 / 60, t as i64 % 60)).unwrap_or_default();
-                Some(if d.is_animated() {
-                    "GIF".into()
-                } else if mime.starts_with("video/") {
-                    format!("Видео{time}")
-                } else if mime == "audio/ogg" {
-                    format!("Голосовое{time}")
-                } else if mime.starts_with("audio/") {
-                    format!("Музыка: {}", d.audio_title().or(d.name()).unwrap_or("без названия"))
-                } else {
-                    format!("Файл: {}", d.name().unwrap_or("без названия"))
-                })
+                file = self.file(&d);
+                file.as_ref().map(label)
             }
             Some(Media::Poll(_)) => Some("Опрос".into()),
             Some(Media::Contact(_)) => Some("Контакт".into()),
@@ -356,8 +361,196 @@ impl Net {
             service,
             media,
             photo,
+            file,
             reply_to: m.reply_to_message_id(),
+            album: m.grouped_id(),
             sending: Sending::No,
+        }
+    }
+
+    fn file(&self, d: &Document) -> Option<File> {
+        use tl::enums::DocumentAttribute as A;
+        let Some(tl::enums::Document::Document(raw)) = &d.raw.document else { return None };
+        let mime = raw.mime_type.as_str();
+        let mut f = File {
+            id: raw.id,
+            kind: if mime.starts_with("video/") {
+                FileKind::Video
+            } else if mime.starts_with("audio/") {
+                FileKind::Music
+            } else {
+                FileKind::Other
+            },
+            w: 0,
+            h: 0,
+            secs: 0.,
+            name: String::new(),
+            size: raw.size.max(0) as u64,
+            ext: String::new(),
+            wave: vec![],
+        };
+        let (mut title, mut animated, mut sticker) = (None, false, false);
+        for a in &raw.attributes {
+            match a {
+                A::Video(v) => {
+                    (f.w, f.h, f.secs) = (v.w, v.h, v.duration);
+                    if v.round_message {
+                        f.kind = FileKind::Round;
+                    }
+                }
+                A::ImageSize(s) => (f.w, f.h) = (s.w, s.h),
+                A::Audio(v) => {
+                    f.secs = v.duration as f64;
+                    if v.voice {
+                        f.kind = FileKind::Voice;
+                        f.wave = v.waveform.as_deref().map(crate::media::unpack_wave).unwrap_or_default();
+                    }
+                    title = match (&v.performer, &v.title) {
+                        (Some(p), Some(t)) => Some(format!("{p} — {t}")),
+                        (None, Some(t)) => Some(t.clone()),
+                        _ => None,
+                    };
+                }
+                A::Animated => animated = true,
+                A::Sticker(_) => sticker = true,
+                A::Filename(n) => f.name = n.file_name.clone(),
+                _ => {}
+            }
+        }
+        // The kind of name a stranger gave must not decide where the file lands.
+        let own: String = f.name.rsplit_once('.').map(|(_, e)| e).unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+        f.ext = match mime {
+            "video/mp4" => "mp4".into(),
+            "video/webm" => "webm".into(),
+            "video/quicktime" => "mov".into(),
+            "audio/ogg" => "ogg".into(),
+            "audio/mpeg" => "mp3".into(),
+            "audio/mp4" | "audio/x-m4a" => "m4a".into(),
+            "image/webp" => "webp".into(),
+            "application/x-tgsticker" => "tgs".into(),
+            _ if !own.is_empty() => own,
+            _ => "bin".into(),
+        };
+        if sticker {
+            f.kind = FileKind::Sticker;
+        } else if animated && f.ext == "mp4" {
+            f.kind = FileKind::Gif;
+        } else if f.kind == FileKind::Video && f.ext == "webm" {
+            f.kind = FileKind::Other; // macOS cannot play it
+        }
+        if let Some(title) = title {
+            f.name = title;
+        }
+        let mut known = self.known.lock().unwrap();
+        if let Some((size, w, h)) = best_size(&d.thumbs()) {
+            known.thumbs.insert(f.id, size);
+            if f.w == 0 {
+                (f.w, f.h) = (w, h);
+            }
+        }
+        known.docs.insert(f.id, d.clone());
+        Some(f)
+    }
+
+    fn files(&self, docs: Vec<tl::enums::Document>) -> Vec<File> {
+        docs.into_iter()
+            .filter_map(|d| {
+                let raw = tl::types::MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: false,
+                    round: false,
+                    voice: false,
+                    document: Some(d),
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                };
+                self.file(&Document::from_raw_media(raw))
+            })
+            .collect()
+    }
+
+    async fn stickers(&self) -> Res<()> {
+        use tl::enums::messages as M;
+        let mut sets = Vec::new();
+        if let M::FavedStickers::Stickers(s) = self.client.invoke(&tl::functions::messages::GetFavedStickers { hash: 0 }).await? {
+            sets.push(("Избранные".to_string(), self.files(s.stickers)));
+        }
+        let recent = tl::functions::messages::GetRecentStickers { attached: false, hash: 0 };
+        if let M::RecentStickers::Stickers(s) = self.client.invoke(&recent).await? {
+            sets.push(("Недавние".to_string(), self.files(s.stickers)));
+        }
+        sets.retain(|(_, files)| !files.is_empty());
+        self.send(Event::Stickers(sets.clone()));
+        if let M::AllStickers::Stickers(all) = self.client.invoke(&tl::functions::messages::GetAllStickers { hash: 0 }).await? {
+            for set in all.sets.into_iter().take(20) {
+                let tl::enums::StickerSet::Set(set) = set;
+                let request = tl::functions::messages::GetStickerSet {
+                    stickerset: tl::types::InputStickerSetId { id: set.id, access_hash: set.access_hash }.into(),
+                    hash: 0,
+                };
+                if let Ok(M::StickerSet::Set(full)) = self.client.invoke(&request).await {
+                    sets.push((set.title, self.files(full.documents)));
+                    self.send(Event::Stickers(sets.clone()));
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await; // Telegram dislikes bursts
+            }
+        }
+        Ok(())
+    }
+
+    async fn attach(&self, chat: i64, paths: Vec<PathBuf>, text: String, reply_to: Option<i32>) -> Res<Vec<Msg>> {
+        let peer = self.peer(chat).ok_or("чат не найден")?;
+        let (visual, other): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_photo(p) || is_video(p));
+        let mut sent = Vec::new();
+        let mut text = Some(text);
+        for group in visual.chunks(10) {
+            let mut album = Vec::new();
+            for (n, path) in group.iter().enumerate() {
+                let up = self.client.upload_file(path).await?;
+                let media = InputMedia::new().reply_to(if n == 0 { reply_to } else { None }).caption(text.take().unwrap_or_default());
+                album.push(if is_photo(path) {
+                    media.photo(up)
+                } else {
+                    let (w, h, secs) = crate::media::probe(path).unwrap_or((0, 0, 0.));
+                    media.document(up).attribute(Attribute::Video {
+                        round_message: false,
+                        supports_streaming: true,
+                        duration: Duration::from_secs_f64(secs.max(0.)),
+                        w,
+                        h,
+                    })
+                });
+            }
+            let done = self.client.send_album(peer, album).await?;
+            sent.extend(done.iter().flatten().map(|m| self.message(m)));
+        }
+        for path in other {
+            let up = self.client.upload_file(&path).await?;
+            let message = InputMessage::new().text(text.take().unwrap_or_default()).reply_to(reply_to).file(up);
+            sent.push(self.message(&self.client.send_message(peer, message).await?));
+        }
+        Ok(sent)
+    }
+
+    async fn post(&self, chat: i64, message: InputMessage) -> Res<Vec<Msg>> {
+        let peer = self.peer(chat).ok_or("чат не найден")?;
+        Ok(vec![self.message(&self.client.send_message(peer, message).await?)])
+    }
+
+    fn sent(&self, chat: i64, temp: i32, result: Res<Vec<Msg>>) {
+        let mut messages = match result {
+            Ok(m) => m.into_iter(),
+            Err(e) => return self.send(Event::Sent { chat, temp, result: Err(explain(&e.to_string())) }),
+        };
+        match messages.next() {
+            Some(first) => self.send(Event::Sent { chat, temp, result: Ok(first) }),
+            None => self.send(Event::Sent { chat, temp, result: Err("Telegram не подтвердил отправку. Проверь чат".into()) }),
+        }
+        for message in messages {
+            self.send(Event::New { chat, message, info: None });
         }
     }
 
@@ -421,6 +614,55 @@ impl Net {
                     None => Err("Чат не найден".into()),
                 };
                 self.send(Event::Sent { chat, temp, result });
+            }
+            Cmd::Attach { chat, temp, paths, text, reply_to } => {
+                self.sent(chat, temp, self.attach(chat, paths, text, reply_to).await);
+            }
+            Cmd::Voice { chat, temp, path, secs, wave, reply_to } => {
+                let result = match self.client.upload_file(&path).await {
+                    Ok(up) => {
+                        let voice = Attribute::Voice { duration: Duration::from_secs(secs.max(1) as u64), waveform: Some(wave) };
+                        let message = InputMessage::new().reply_to(reply_to).mime_type("audio/ogg").document(up).attribute(voice);
+                        self.post(chat, message).await
+                    }
+                    Err(e) => Err(e.into()),
+                };
+                let _ = tokio::fs::remove_file(path).await;
+                self.sent(chat, temp, result);
+            }
+            Cmd::Known { chat, temp, id, reply_to } => {
+                let doc = self.known.lock().unwrap().docs.get(&id).cloned();
+                let result = match doc {
+                    Some(d) => self.post(chat, InputMessage::new().reply_to(reply_to).media(d.to_raw_input_media())).await,
+                    None => Err("файл не найден".into()),
+                };
+                self.sent(chat, temp, result);
+            }
+            Cmd::Stickers => {
+                if let Err(e) = self.stickers().await {
+                    self.send(Event::Error(explain(&e.to_string())));
+                }
+            }
+            Cmd::Gifs => match self.client.invoke(&tl::functions::messages::GetSavedGifs { hash: 0 }).await {
+                Ok(tl::enums::messages::SavedGifs::Gifs(g)) => self.send(Event::Gifs(self.files(g.gifs))),
+                Ok(_) => {}
+                Err(e) => self.send(Event::Error(explain(&e.to_string()))),
+            },
+            Cmd::Thumb(id) => {
+                let size = self.known.lock().unwrap().thumbs.get(&id).cloned();
+                if let Some(size) = size
+                    && self.download(&size, &self.store.thumb(id)).await
+                {
+                    self.send(Event::PhotoReady);
+                }
+            }
+            Cmd::File(id) => {
+                let doc = self.known.lock().unwrap().docs.get(&id).cloned();
+                let ok = match doc.as_ref().and_then(|d| Some((d, self.file(d)?))) {
+                    Some((d, f)) => self.download(d, &self.store.file(&f)).await,
+                    None => false,
+                };
+                self.send(Event::File { id, ok });
             }
             Cmd::Read(chat) => {
                 if let Some(peer) = self.peer(chat)
@@ -517,6 +759,31 @@ fn best_size(sizes: &[PhotoSize]) -> Option<(PhotoSize, i32, i32)> {
     (!all.is_empty()).then(|| all.swap_remove(fit))
 }
 
+fn has_ext(path: &std::path::Path, list: &[&str]) -> bool {
+    path.extension().is_some_and(|e| list.contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
+
+pub fn is_photo(path: &std::path::Path) -> bool {
+    has_ext(path, &["jpg", "jpeg", "png", "webp"]) && std::fs::metadata(path).is_ok_and(|m| m.len() < 10 << 20)
+}
+
+fn is_video(path: &std::path::Path) -> bool {
+    has_ext(path, &["mp4", "mov", "m4v"])
+}
+
+fn label(f: &File) -> String {
+    let time = format!("{}:{:02}", f.secs as i64 / 60, f.secs as i64 % 60);
+    match f.kind {
+        FileKind::Gif => "GIF".into(),
+        FileKind::Video => format!("Видео {time}"),
+        FileKind::Round => format!("Кружок {time}"),
+        FileKind::Voice => format!("Голосовое {time}"),
+        FileKind::Music => format!("Музыка: {}", f.name),
+        FileKind::Sticker => "Стикер".into(),
+        FileKind::Other => format!("Файл: {}", f.name),
+    }
+}
+
 fn styles(text: &str, entities: &[tl::enums::MessageEntity]) -> Vec<(usize, usize, Style)> {
     use tl::enums::MessageEntity as E;
     entities
@@ -567,6 +834,9 @@ fn explain(error: &str) -> String {
         ("FLOOD_WAIT", "Telegram просит подождать. Попробуй позже"),
         ("CHAT_WRITE_FORBIDDEN", "Сюда нельзя писать"),
         ("USER_BANNED_IN_CHANNEL", "Telegram ограничил тебе отправку сообщений"),
+        ("MEDIA_CAPTION_TOO_LONG", "Подпись к файлу слишком длинная"),
+        ("CHAT_SEND_", "В этом чате такое отправлять нельзя"),
+        ("VOICE_MESSAGES_FORBIDDEN", "Этому человеку нельзя отправлять голосовые"),
         ("PEER_FLOOD", "Telegram ограничил тебе отправку сообщений"),
         ("AUTH_KEY_UNREGISTERED", "Сеанс завершён. Войди заново"),
     ];

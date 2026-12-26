@@ -1,6 +1,6 @@
 //! Files on disk: keys, the session, and a small cache that makes the window useful before the network answers.
 
-use crate::model::{Chat, Msg};
+use crate::model::{Chat, File, Msg};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs;
 use std::io::Write;
@@ -49,6 +49,14 @@ impl Store {
 
     pub fn photo(&self, id: i64) -> PathBuf {
         self.media(&format!("{id}.jpg"))
+    }
+
+    pub fn file(&self, f: &File) -> PathBuf {
+        self.media(&format!("{}.{}", f.id, f.ext))
+    }
+
+    pub fn thumb(&self, id: i64) -> PathBuf {
+        self.media(&format!("t{id}.img"))
     }
 
     pub fn chats(&self) -> Vec<Chat> {

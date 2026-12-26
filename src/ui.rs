@@ -1,6 +1,7 @@
 //! The window: chats on the left, one conversation on the right.
 
 use crate::backend::{Auth, Cmd, Event};
+use crate::extras::{Extras, fit};
 use crate::model::{Style, *};
 use crate::store::Store;
 use chrono::{Datelike, Local, TimeZone};
@@ -15,21 +16,24 @@ use std::ops::Range;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-const BG: u32 = 0x161c26;
-const SIDE: u32 = 0x1b2330;
-const LINE: u32 = 0x263142;
-const HOVER: u32 = 0x222c3b;
+pub const BG: u32 = 0x161c26;
+pub const SIDE: u32 = 0x1b2330;
+pub const LINE: u32 = 0x263142;
+pub const HOVER: u32 = 0x222c3b;
 const ACTIVE: u32 = 0x2d4a73;
-const BUBBLE: u32 = 0x232e3e;
+pub const BUBBLE: u32 = 0x232e3e;
 const MINE: u32 = 0x2f4d78;
-const TEXT: u32 = 0xe6ebf2;
-const DIM: u32 = 0x8b98aa;
-const BLUE: u32 = 0x8fb8ff;
-const RED: u32 = 0xf08a8a;
+pub const TEXT: u32 = 0xe6ebf2;
+pub const DIM: u32 = 0x8b98aa;
+pub const BLUE: u32 = 0x8fb8ff;
+pub const RED: u32 = 0xf08a8a;
 const PEOPLE: [u32; 7] = [0xe08a7a, 0xd9a35f, 0x8fbf7a, 0x6fbfb4, 0x7fb0ea, 0xb09ae6, 0xdd8fb8];
 
 const ROW: f32 = 64.;
-const PHOTO: f32 = 320.;
+pub const PHOTO: f32 = 320.;
+pub const ROUND: f32 = 240.;
+const ALBUM: f32 = 400.;
+const GAP: f32 = 4.;
 
 actions!(strizh, [Quit, Find, Dismiss]);
 
@@ -57,26 +61,27 @@ struct Conv {
 }
 
 pub struct Strizh {
-    cmds: UnboundedSender<Cmd>,
-    store: Store,
+    pub cmds: UnboundedSender<Cmd>,
+    pub store: Store,
     auth: Auth,
-    chats: Vec<Chat>,
+    pub chats: Vec<Chat>,
     found: Vec<Chat>,
     convs: HashMap<i64, Conv>,
-    open: Option<i64>,
+    pub open: Option<i64>,
     list: ListState,
     search: Entity<InputState>,
-    compose: Entity<TextareaState>,
+    pub compose: Entity<TextareaState>,
     login: Entity<InputState>,
     busy: bool,
-    reply: Option<i32>,
+    pub reply: Option<i32>,
     error: Option<String>,
     error_ix: usize,
     asked: HashSet<i64>,
-    temp: i32,
-    active: bool,
+    pub temp: i32,
+    pub active: bool,
     demo: bool,
     dirty: bool,
+    pub x: Extras,
     _subs: Vec<Subscription>,
 }
 
@@ -164,11 +169,12 @@ impl Strizh {
             active: true,
             demo,
             dirty: false,
+            x: Extras::default(),
             _subs: subs,
         }
     }
 
-    fn cmd(&self, cmd: Cmd) {
+    pub fn cmd(&self, cmd: Cmd) {
         let _ = self.cmds.send(cmd);
     }
 
@@ -279,6 +285,9 @@ impl Strizh {
                 }
                 self.dirty = true;
             }
+            Event::File { id, ok } => self.file_arrived(id, ok, window, cx),
+            Event::Stickers(sets) => self.x.stickers = sets,
+            Event::Gifs(gifs) => self.x.gifs = gifs,
             Event::PhotoReady => {} // drawing again is enough, the file is there
             Event::Found { query, chats } => {
                 if self.search.read(cx).value().trim() == query {
@@ -292,7 +301,7 @@ impl Strizh {
         }
     }
 
-    fn fail(&mut self, text: String, cx: &mut Context<Self>) {
+    pub fn fail(&mut self, text: String, cx: &mut Context<Self>) {
         self.error = Some(text);
         self.error_ix += 1;
         let ix = self.error_ix;
@@ -330,7 +339,7 @@ impl Strizh {
             if current {
                 self.list.splice(0..0, n);
                 if n > 0 {
-                    self.list.remeasure_items(n..n + 1); // it may lose the date above it
+                    self.list.remeasure_items(album(&conv.messages, n)); // it may lose the date above it
                 }
             }
         } else {
@@ -377,6 +386,7 @@ impl Strizh {
             if self.open == Some(chat) {
                 let n = conv.messages.len();
                 self.list.splice(n - 1..n - 1, 1);
+                self.list.remeasure_items(album(&conv.messages, n - 1));
             }
         }
         self.changed();
@@ -392,7 +402,7 @@ impl Strizh {
         {
             conv.messages[ix] = message;
             if self.open == Some(chat) {
-                self.list.remeasure_items(ix..ix + 1);
+                self.list.remeasure_items(album(&conv.messages, ix));
             }
         }
     }
@@ -405,8 +415,10 @@ impl Strizh {
                 conv.messages.remove(ix);
                 if current {
                     self.list.splice(ix..ix + 1, 0);
-                    if ix < conv.messages.len() {
-                        self.list.remeasure_items(ix..ix + 1);
+                    for near in [ix.saturating_sub(1), ix] {
+                        if near < conv.messages.len() {
+                            self.list.remeasure_items(album(&conv.messages, near));
+                        }
                     }
                 }
             }
@@ -456,6 +468,7 @@ impl Strizh {
             self.changed();
         }
         self.save(cx);
+        self.leave_chat(window, cx);
         self.open = Some(id);
         self.reply = None;
         // A few recent conversations stay in memory, the rest are read from disk again.
@@ -500,9 +513,16 @@ impl Strizh {
         }
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.compose.read(cx).value().trim().to_string();
         let Some(id) = self.open else { return };
+        if !self.x.attached.is_empty() {
+            if text.encode_utf16().count() > 1024 {
+                return self.fail("Подпись к файлу длиннее 1024 знаков".into(), cx);
+            }
+            self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+            return self.send_attached(text, cx);
+        }
         if text.is_empty() {
             return;
         }
@@ -515,14 +535,18 @@ impl Strizh {
         message.reply_to = self.reply.take();
         message.sending = Sending::Pending;
         let reply_to = message.reply_to;
-        if let Some(conv) = self.convs.get_mut(&id) {
+        self.show_pending(id, message);
+        self.cmd(Cmd::Send { chat: id, temp: self.temp, text, reply_to });
+        cx.notify();
+    }
+
+    pub fn show_pending(&mut self, chat: i64, message: Msg) {
+        if let Some(conv) = self.convs.get_mut(&chat) {
             conv.messages.push(message);
             let n = conv.messages.len();
             self.list.splice(n - 1..n - 1, 1);
             self.list.scroll_to_end();
         }
-        self.cmd(Cmd::Send { chat: id, temp: self.temp, text, reply_to });
-        cx.notify();
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -559,7 +583,9 @@ impl Strizh {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reply.take().is_none() {
+        if self.x.viewer.take().is_some() || self.x.panel.take().is_some() {
+            // one step at a time
+        } else if self.reply.take().is_none() {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
             self.found.clear();
             self.compose.update(cx, |s, cx| s.focus(window, cx));
@@ -570,6 +596,9 @@ impl Strizh {
     /// The window plays by itself and writes 15 raw frames a second to stdout. See tools/gif.sh.
     #[cfg(feature = "tour")]
     pub fn tour(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dir) = std::env::var_os("STRIZH_SHOTS") {
+            return self.shots(dir.into(), window, cx);
+        }
         cx.spawn_in(window, async move |_, cx| {
             use std::io::Write;
             for frame in 0.. {
@@ -617,6 +646,76 @@ impl Strizh {
                 wait(cx, 130).await;
             }
             wait(cx, 1800).await;
+            let _ = cx.update(|_, cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// `STRIZH_SHOTS=folder`: goes through every kind of message and saves what the window shows.
+    #[cfg(feature = "tour")]
+    fn shots(&self, dir: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::extras::Tab;
+        cx.spawn_in(window, async move |this, cx| {
+            // The system does not draw windows that nobody sees, so it is done by hand.
+            async fn wait(cx: &mut AsyncWindowContext, ms: u64) {
+                for _ in 0..ms / 33 {
+                    cx.background_executor().timer(Duration::from_millis(33)).await;
+                    let _ = cx.update(|window, cx| window.draw(cx).clear(cx));
+                }
+            }
+            wait(cx, 1000).await;
+            for (step, name) in ["round", "media", "album", "emoji", "stickers", "gifs", "attached", "viewer", "end"].into_iter().enumerate() {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.active = true;
+                    let files: Vec<File> = this.open.map(|id| this.convs[&id].messages.iter().filter_map(|m| m.file.clone()).collect()).unwrap_or_default();
+                    let mut play = |this: &mut Self, kind| {
+                        if let Some(f) = files.iter().find(|f| f.kind == kind) {
+                            this.open_file(f, window, cx);
+                        }
+                    };
+                    match step {
+                        0 => {
+                            let chat = this.chats.iter().find(|c| c.id == 3).cloned().unwrap();
+                            this.open_chat(chat, window, cx);
+                        }
+                        1 => {
+                            this.list.scroll_to(ListOffset { item_ix: 21, offset_in_item: px(0.) });
+                            play(this, FileKind::Voice);
+                        }
+                        2 => this.list.scroll_to(ListOffset { item_ix: 18, offset_in_item: px(0.) }),
+                        3 => this.show_tab(Tab::Emoji, cx),
+                        4 => this.show_tab(Tab::Stickers, cx),
+                        5 => this.show_tab(Tab::Gifs, cx),
+                        6 => {
+                            this.x.panel = None;
+                            let paths = [this.store.photo(1), this.store.photo(2), this.store.media("16.pdf")];
+                            this.attach(paths, cx);
+                        }
+                        7 => this.x.viewer = Some(this.store.photo(1)),
+                        _ => {
+                            this.x.viewer = None;
+                            this.send_attached("Три файла разом".into(), cx);
+                            this.list.scroll_to_end();
+                        }
+                    }
+                    cx.notify();
+                });
+                if step == 0 {
+                    wait(cx, 600).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let f = this.convs[&3].messages.iter().filter_map(|m| m.file.clone()).find(|f| f.kind == FileKind::Round);
+                        f.inspect(|f| this.open_file(f, window, cx));
+                    });
+                }
+                wait(cx, 1500).await;
+                let _ = this.update(cx, |this, _| {
+                    let playing: Vec<_> = this.x.videos.iter().map(|(id, v)| (*id, v.frame.is_some())).collect();
+                    eprintln!("{name}: videos {playing:?}, sound {:?}", this.x.sound.as_ref().map(|(s, _)| s.progress()));
+                });
+                if let Ok(Ok(image)) = cx.update(|window, _| window.render_to_image()) {
+                    let _ = image.save(dir.join(format!("{step}-{name}.png")));
+                }
+            }
             let _ = cx.update(|_, cx| cx.quit());
         })
         .detach();
@@ -756,6 +855,7 @@ impl Strizh {
             .size_full()
             .flex()
             .flex_col()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach(paths.paths().to_vec(), cx)))
             .child(
                 div()
                     .h(px(56.))
@@ -784,7 +884,8 @@ impl Strizh {
                     .when_some(empty, |d, text| {
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().text_sm().text_color(rgb(DIM)).child(text))
                     })
-                    .child(list(self.list.clone(), cx.processor(|this, ix, _, cx| this.message(ix, cx))).size_full()),
+                    .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.message(ix, window, cx))).size_full())
+                    .when_some(self.x.panel.filter(|_| chat.can_write), |d, tab| d.child(self.panel(tab, cx))),
             )
             .when_some(reply, |d, text| {
                 d.child(
@@ -804,24 +905,27 @@ impl Strizh {
                 )
             })
             .child(if chat.can_write {
-                div()
-                    .p_3()
-                    .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.compose)))
-                    .child(Button::new("send").primary().label("Отправить").on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
+                let field = Textarea::new(&self.compose).into_any_element();
+                let empty = self.compose.read(cx).value().trim().is_empty();
+                div().capture_action(cx.listener(Self::paste)).child(self.composer(field, empty, cx))
             } else {
                 div().p_4().text_sm().text_color(rgb(DIM)).child("Здесь можно только читать")
             })
             .into_any_element()
     }
 
-    fn message(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn message(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some((chat, conv)) = self.open.and_then(|id| Some((self.chats.iter().find(|c| c.id == id)?, self.convs.get(&id)?))) else {
             return div().into_any_element();
         };
         let Some(m) = conv.messages.get(ix) else { return div().into_any_element() };
+        let group = album(&conv.messages, ix);
+        if ix != group.start {
+            return div().into_any_element(); // drawn together with the first one
+        }
+        let group = &conv.messages[group];
+        // The caption may belong to any picture of the album.
+        let words = group.iter().find(|m| !m.text.is_empty()).unwrap_or(m);
         let before = ix.checked_sub(1).map(|i| &conv.messages[i]);
         let day = before.is_none_or(|b| day_of(b.date) != day_of(m.date)).then(|| long_date(m.date));
         let first = day.is_some() || before.is_none_or(|b| b.sender_id != m.sender_id || b.out != m.out || b.service || m.date - b.date > 600);
@@ -844,31 +948,51 @@ impl Strizh {
         };
         let time = Local.timestamp_opt(m.date, 0).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default();
         let foot = format!("{}{time}{state}", if m.edited { "изменено " } else { "" });
-        let (id, text, photo, media) = (m.id, m.text.clone(), m.photo.clone(), m.media.clone());
+        let (id, text, media) = (m.id, words.text.clone(), m.media.clone());
+        let shots: Vec<_> = group.iter().map(|m| (m.photo.clone(), m.file.clone())).collect();
         let failed = m.sending == Sending::Failed;
         let (out, person) = (m.out, PEOPLE[m.sender_id.unsigned_abs() as usize % PEOPLE.len()]);
-        let body = (!text.is_empty()).then(|| rich_text(id, &text, &m.styles));
+        let body = (!text.is_empty()).then(|| rich_text(id, &text, &words.styles));
 
-        let picture = photo.map(|p| {
-            let scale = (PHOTO / p.w.max(1) as f32).min(PHOTO / p.h.max(1) as f32).min(1.);
-            let (w, h) = (px(p.w as f32 * scale), px(p.h as f32 * scale));
-            let path = self.store.photo(p.id);
-            let ready = path.exists();
-            if !ready && self.auth == Auth::Ready && self.asked.insert(p.id) {
-                self.cmd(Cmd::Photo(p.id));
+        let bare = matches!(shots.as_slice(), [(_, Some(f))] if matches!(f.kind, FileKind::Sticker | FileKind::Round));
+        let picture = match shots.as_slice() {
+            [(Some(p), _)] => {
+                let scale = (PHOTO / p.w.max(1) as f32).min(PHOTO / p.h.max(1) as f32).min(1.);
+                Some(self.picture(p, p.w as f32 * scale, p.h as f32 * scale, cx).into_any_element())
             }
-            div().w(w).h(h).rounded_md().overflow_hidden().bg(rgb(HOVER)).when(ready, |d| d.child(img(path).size_full()))
-        });
+            [(None, Some(f))] => Some(match f.kind {
+                FileKind::Sticker => self.sticker(f, 180.).into_any_element(),
+                FileKind::Round => self.moving(f, ROUND, ROUND, window, cx).into_any_element(),
+                FileKind::Video | FileKind::Gif => {
+                    let (w, h) = fit(f.w, f.h, PHOTO);
+                    self.moving(f, w, h, window, cx).into_any_element()
+                }
+                _ => self.file_row(f, cx).into_any_element(),
+            }),
+            [_] | [] => None,
+            many => {
+                // Two in a row; with an odd number the first one takes the whole width.
+                let mut grid = div().w(px(ALBUM)).flex().flex_wrap().gap(px(GAP));
+                for (n, shot) in many.iter().enumerate() {
+                    let wide = n == 0 && many.len() % 2 == 1;
+                    let (w, h) = if wide { (ALBUM, ALBUM * 0.66) } else { ((ALBUM - GAP) / 2., (ALBUM - GAP) / 2.) };
+                    grid = match shot {
+                        (Some(p), _) => grid.child(self.picture(p, w, h, cx)),
+                        (_, Some(f)) => grid.child(self.moving(f, w, h, window, cx)),
+                        _ => grid,
+                    };
+                }
+                Some(grid.into_any_element())
+            }
+        };
         let has_picture = picture.is_some();
         let this = cx.weak_entity();
         let bubble = div()
             .id(("message", id as u32 as u64))
             .max_w(px(560.))
             .min_w_0()
-            .px_3()
-            .py_2()
             .rounded_xl()
-            .bg(rgb(if out { MINE } else { BUBBLE }))
+            .when(!bare, |d| d.px_3().py_2().bg(rgb(if out { MINE } else { BUBBLE })))
             .flex()
             .flex_col()
             .gap_1()
@@ -898,6 +1022,25 @@ impl Strizh {
         head(div().w_full())
             .child(div().w_full().px_4().pt(px(if first { 8. } else { 2. })).flex().when(out, |d| d.justify_end()).child(bubble))
             .into_any_element()
+    }
+
+    fn picture(&mut self, photo: &Photo, w: f32, h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let path = self.store.photo(photo.id);
+        let ready = path.exists();
+        if !ready && self.auth == Auth::Ready && self.asked.insert(photo.id) {
+            self.cmd(Cmd::Photo(photo.id));
+        }
+        let frame = div().id(("photo", photo.id as u64)).w(px(w)).h(px(h)).flex_none().rounded_md().overflow_hidden().bg(rgb(HOVER));
+        if !ready {
+            return frame;
+        }
+        let shown = path.clone();
+        frame.cursor_pointer().child(img(path).size_full().rounded_md().object_fit(ObjectFit::Cover)).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.x.viewer = Some(shown.clone());
+                cx.notify();
+            },
+        ))
     }
 
     fn sign_in_screen(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -957,6 +1100,7 @@ impl Render for Strizh {
                     d.child(self.sign_in_screen(cx))
                 }
             })
+            .when_some(self.x.viewer.clone(), |d, path| d.child(self.viewer(path, cx)))
             .when_some(self.error.clone(), |d, text| {
                 d.child(
                     div().absolute().bottom(px(80.)).left_0().right_0().flex().justify_center().child(

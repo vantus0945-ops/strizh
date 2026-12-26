@@ -1,6 +1,7 @@
 //! Plain data shared by the network side and the interface.
 
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +54,31 @@ pub struct Photo {
     pub h: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FileKind {
+    Video,
+    Round,
+    Gif,
+    Voice,
+    Music,
+    Sticker,
+    Other,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct File {
+    pub id: i64,
+    pub kind: FileKind,
+    pub w: i32,
+    pub h: i32,
+    pub secs: f64,
+    pub name: String,
+    pub size: u64,
+    pub ext: String,
+    /// Heights from 0 to 31, only for voice messages.
+    pub wave: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Sending {
     No,
@@ -75,7 +101,12 @@ pub struct Msg {
     pub service: bool,
     pub media: Option<String>,
     pub photo: Option<Photo>,
+    #[serde(default)]
+    pub file: Option<File>,
     pub reply_to: Option<i32>,
+    /// Pictures sent together share this number.
+    #[serde(default)]
+    pub album: Option<i64>,
     pub sending: Sending,
 }
 
@@ -89,6 +120,16 @@ impl Msg {
             _ => text,
         }
     }
+}
+
+/// The messages shown together with message `ix`. Only pictures and videos make an album.
+pub fn album(messages: &[Msg], ix: usize) -> Range<usize> {
+    let Some(id) = messages.get(ix).and_then(|m| m.album) else { return ix..ix + 1 };
+    let same = |m: &&Msg| m.album == Some(id);
+    let from = ix - messages[..ix].iter().rev().take_while(same).count();
+    let to = ix + messages[ix..].iter().take_while(same).count();
+    let visual = |m: &Msg| m.photo.is_some() || m.file.as_ref().is_some_and(|f| f.kind == FileKind::Video);
+    if messages[from..to].iter().all(visual) { from..to } else { ix..ix + 1 }
 }
 
 /// Telegram counts text in UTF-16 units, Rust in bytes.
@@ -125,6 +166,22 @@ mod tests {
         assert_eq!(utf16_to_bytes(text, 0, 0), None);
         let (a, b) = utf16_to_bytes(text, 10, 99).unwrap();
         assert_eq!(&text[a..b], "мир");
+    }
+
+    #[test]
+    fn albums_are_found_from_any_picture() {
+        let mut all: Vec<_> = (0..6).map(|i| crate::demo::message(i, false, "", 0)).collect();
+        for m in &mut all[1..4] {
+            m.album = Some(7);
+            m.photo = Some(Photo { id: 1, w: 1, h: 1 });
+        }
+        for ix in 1..4 {
+            assert_eq!(album(&all, ix), 1..4);
+        }
+        assert_eq!(album(&all, 0), 0..1);
+        assert_eq!(album(&all, 5), 5..6);
+        all[2].photo = None; // a file among them: shown one by one
+        assert_eq!(album(&all, 1), 1..2);
     }
 
     #[test]

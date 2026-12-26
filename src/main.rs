@@ -2,8 +2,10 @@
 
 mod backend;
 mod demo;
+mod media;
 mod model;
 mod store;
+mod extras;
 mod ui;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
@@ -38,11 +40,11 @@ fn main() {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("no threads");
         runtime.block_on(async {
-            if demo { demo::run(cmd_rx, event_tx).await } else { backend::run(net, cached, cmd_rx, event_tx).await }
+            if demo { demo::run(net, cmd_rx, event_tx).await } else { backend::run(net, cached, cmd_rx, event_tx).await }
         });
     });
 
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         ui::bind(cx);
@@ -67,6 +69,7 @@ fn main() {
             })
         })
         .detach_and_log_err(cx);
+        #[cfg(not(feature = "tour"))]
         cx.activate(true);
     });
 }

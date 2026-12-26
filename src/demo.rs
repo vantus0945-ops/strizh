@@ -2,6 +2,7 @@
 
 use crate::backend::{Auth, Cmd, Event};
 use crate::model::*;
+use crate::store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const NAMES: &[&str] = &[
@@ -39,7 +40,9 @@ pub fn message(id: i32, out: bool, text: &str, date: i64) -> Msg {
         service: false,
         media: None,
         photo: None,
+        file: None,
         reply_to: None,
+        album: None,
         sending: Sending::No,
     }
 }
@@ -60,6 +63,36 @@ fn history(chat: i64, before: i32, count: i32, now: i64) -> Vec<Msg> {
             m
         })
         .collect()
+}
+
+fn file(id: i64, kind: FileKind, w: i32, h: i32, secs: f64, name: &str, ext: &str) -> File {
+    let wave = if kind == FileKind::Voice { (0..100).map(|i| (16. + 14. * (i as f32 * 0.7).sin() * (i as f32 * 0.13).cos()) as u8).collect() } else { vec![] };
+    File { id, kind, w, h, secs, name: name.into(), size: 2_400_000, ext: ext.into(), wave }
+}
+
+/// One of everything. The files come from tools/demo_media.sh; without them the chat stays plain.
+fn gallery(now: i64) -> Vec<Msg> {
+    use FileKind::*;
+    let mut all = vec![];
+    for (n, (w, h)) in [(800, 600), (600, 800), (700, 700)].into_iter().enumerate() {
+        let mut m = message(5001 + n as i32, false, if n == 0 { "Вечер, набережная и небо. Какое фото лучше?" } else { "" }, now - 900);
+        (m.album, m.photo) = (Some(1), Some(Photo { id: n as i64 + 1, w, h }));
+        all.push(m);
+    }
+    let files = [
+        file(11, Video, 640, 360, 6., "", "mp4"),
+        file(14, Voice, 0, 0, 8., "", "ogg"),
+        file(13, Gif, 320, 240, 4., "", "mp4"),
+        file(16, Other, 0, 0, 0., "Маршрут похода.pdf", "pdf"),
+        file(15, Sticker, 256, 256, 0., "", "webp"),
+        file(12, Round, 384, 384, 6., "", "mp4"),
+    ];
+    for (n, f) in files.into_iter().enumerate() {
+        let mut m = message(5010 + n as i32, n % 2 == 1, "", now - 800 + n as i64 * 60);
+        m.file = Some(f);
+        all.push(m);
+    }
+    all
 }
 
 pub fn chats(now: i64) -> Vec<Chat> {
@@ -86,13 +119,20 @@ pub fn chats(now: i64) -> Vec<Chat> {
         .collect()
 }
 
-pub async fn run(mut cmds: UnboundedReceiver<Cmd>, events: UnboundedSender<Event>) {
+pub async fn run(store: Store, mut cmds: UnboundedReceiver<Cmd>, events: UnboundedSender<Event>) {
     let now = chrono::Utc::now().timestamp();
     let _ = events.send(Event::Auth(Auth::Ready));
     let _ = events.send(Event::Chats(chats(now)));
-    let mut next = 5000;
+    let mut next = 5100;
     while let Some(cmd) = cmds.recv().await {
         let _ = match cmd {
+            Cmd::Open(3) if store.photo(1).exists() => {
+                let mut messages = history(3, 5000, 20, now);
+                messages.extend(gallery(now));
+                events.send(Event::History { chat: 3, messages, older: false, end: false })
+            }
+            Cmd::Stickers => events.send(Event::Stickers(vec![("Недавние".into(), vec![file(15, FileKind::Sticker, 256, 256, 0., "", "webp"); 7])])),
+            Cmd::Gifs => events.send(Event::Gifs(vec![file(13, FileKind::Gif, 320, 240, 4., "", "mp4"); 3])),
             Cmd::Open(chat) => events.send(Event::History { chat, messages: history(chat, 5000, 50, now), older: false, end: false }),
             Cmd::Older(chat, before) => {
                 let messages = history(chat, before, 50, now);
@@ -104,6 +144,10 @@ pub async fn run(mut cmds: UnboundedReceiver<Cmd>, events: UnboundedSender<Event
                 let mut m = message(next, true, &text, chrono::Utc::now().timestamp());
                 m.reply_to = reply_to;
                 events.send(Event::Sent { chat, temp, result: Ok(m) })
+            }
+            Cmd::Attach { chat, temp, text, .. } => {
+                next += 1;
+                events.send(Event::Sent { chat, temp, result: Ok(message(next, true, &text, chrono::Utc::now().timestamp())) })
             }
             _ => Ok(()),
         };
