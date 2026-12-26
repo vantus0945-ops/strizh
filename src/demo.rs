@@ -44,6 +44,7 @@ pub fn message(id: i32, out: bool, text: &str, date: i64) -> Msg {
         reply_to: None,
         album: None,
         reactions: vec![],
+        forwarded: None,
         sending: Sending::No,
     }
 }
@@ -120,6 +121,8 @@ pub fn chats(now: i64) -> Vec<Chat> {
             last: history(id, 5000, 1, now - id * 700).pop(),
             avatar: None,
             has_avatar: false,
+            contact: id % 2 == 0,
+            archived: id % 100 == 9,
         })
         .collect()
 }
@@ -127,6 +130,12 @@ pub fn chats(now: i64) -> Vec<Chat> {
 pub async fn run(store: Store, mut cmds: UnboundedReceiver<Cmd>, events: UnboundedSender<Event>) {
     let now = chrono::Utc::now().timestamp();
     let _ = events.send(Event::Auth(Auth::Ready));
+    let folder = |id, name: &str| Folder { id, name: name.into(), ..Default::default() };
+    let _ = events.send(Event::Folders(vec![
+        Folder { contacts: true, strangers: true, ..folder(2, "Личные") },
+        Folder { groups: true, ..folder(3, "Группы") },
+        Folder { skip_read: true, skip_muted: true, contacts: true, strangers: true, groups: true, ..folder(4, "Новое") },
+    ]));
     let _ = events.send(Event::Chats(chats(now)));
     let later = events.clone();
     tokio::spawn(async move {
@@ -160,6 +169,21 @@ pub async fn run(store: Store, mut cmds: UnboundedReceiver<Cmd>, events: Unbound
                 next += 1;
                 events.send(Event::Sent { chat, temp, result: Ok(message(next, true, &text, chrono::Utc::now().timestamp())) })
             }
+            Cmd::Forward { ids, to, comment, .. } => {
+                let date = chrono::Utc::now().timestamp();
+                if let Some((temp, text)) = comment {
+                    next += 1;
+                    let _ = events.send(Event::Sent { chat: to, temp, result: Ok(message(next, true, &text, date)) });
+                }
+                for _ in ids {
+                    next += 1;
+                    let mut message = message(next, true, "Маршрут готов, выходим в семь", date);
+                    message.forwarded = Some(Origin { id: 3, name: "Аня Светлова".into() });
+                    let _ = events.send(Event::New { chat: to, message, info: None, silent: true });
+                }
+                Ok(())
+            }
+            Cmd::Delete { ids, .. } => events.send(Event::Deleted { channel: None, ids }),
             Cmd::Tops => events.send(Event::Tops(["👍", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "😢", "🎉", "🙏"].map(String::from).to_vec())),
             _ => Ok(()),
         };

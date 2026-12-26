@@ -5,7 +5,8 @@ use crate::camera::{self, Camera};
 use crate::media::{Recorder, Sound, Video, shrink};
 use crate::model::*;
 use crate::ui::*;
-use gpui_kit::component::input::Paste;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, Paste};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -23,8 +24,24 @@ pub enum Tab {
     Gifs,
 }
 
+pub struct Forward {
+    pub from: i64,
+    pub ids: Vec<i32>,
+    pub text: String,
+}
+
+/// The tab of archived chats. Telegram numbers its folders from two.
+pub const ARCHIVE: i32 = -1;
+
 #[derive(Default)]
 pub struct Extras {
+    pub forward: Option<Forward>,
+    /// The list where the chat for forwarding is chosen.
+    pub picking: bool,
+    pub editing: Option<i32>,
+    pub deleting: Option<Vec<i32>>,
+    pub folders: Vec<Folder>,
+    pub folder: Option<i32>,
     pub attached: Vec<PathBuf>,
     pub panel: Option<Tab>,
     pub stickers: Vec<(String, Vec<File>)>,
@@ -38,13 +55,13 @@ pub struct Extras {
     pub viewer: Option<PathBuf>,
     pub camera: Option<Camera>,
     /// The system is asking whether the camera may be used.
-    waiting: bool,
+    pub waiting: bool,
     /// Reactions offered in the menu of a message.
     pub tops: Vec<String>,
     #[cfg(feature = "tour")]
     pub pretend: Option<std::sync::Arc<RenderImage>>,
-    asked: HashSet<(i64, bool)>,
-    ticking: bool,
+    pub asked: HashSet<(i64, bool)>,
+    pub ticking: bool,
 }
 
 pub fn icon(name: &str, size: f32, color: u32) -> Svg {
@@ -193,6 +210,8 @@ impl Strizh {
         }
         self.stop_camera(window, cx);
         self.x.attached.clear();
+        self.x.editing = None;
+        self.x.deleting = None;
         self.x.asked.clear();
         self.x.wanted = None;
     }
@@ -447,6 +466,217 @@ impl Strizh {
                     }),
             )
             .child(div().w(px(200.)).h(px(3.)).rounded_full().bg(rgb(LINE)).child(div().h_full().rounded_full().w(relative(done)).bg(rgb(BLUE))))
+    }
+
+    // ------------------------------------------- forwarding, editing, deleting
+
+    pub fn start_forward(&mut self, ids: Vec<i32>, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.open else { return };
+        self.x.forward = Some(Forward { from, ids, text });
+        self.x.picking = true;
+        self.pick.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn start_edit(&mut self, id: i32, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.reply = None;
+        self.x.forward = None;
+        self.x.editing = Some(id);
+        self.compose.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Leaves the text field as it was before editing, forwarding or replying.
+    pub fn drop_action(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let editing = self.x.editing.take().is_some();
+        if editing {
+            self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.x.picking = false;
+        let had = editing | self.x.forward.take().is_some() | self.reply.take().is_some();
+        cx.notify();
+        had
+    }
+
+    /// Finishes editing or forwarding. Says whether there was something to finish.
+    pub fn submit_action(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(chat) = self.open else { return false };
+        if let Some(id) = self.x.editing {
+            if text.is_empty() {
+                return true;
+            }
+            self.x.editing = None;
+            if let Some(mut m) = self.find(chat, id).filter(|m| m.text != text) {
+                m.text = text.into();
+                m.styles.clear(); // comes back with the answer of Telegram
+                m.edited = true;
+                self.replace(chat, id, m);
+                self.cmd(Cmd::Edit { chat, id, text: text.into() });
+            }
+        } else if let Some(f) = self.x.forward.take() {
+            let comment = (!text.is_empty()).then(|| {
+                self.temp -= 1;
+                let mut m = crate::demo::message(self.temp, true, text, chrono::Utc::now().timestamp());
+                m.sending = Sending::Pending;
+                self.show_pending(chat, m);
+                (self.temp, text.to_string())
+            });
+            self.cmd(Cmd::Forward { from: f.from, ids: f.ids, to: chat, comment });
+        } else {
+            return false;
+        }
+        self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+        true
+    }
+
+    fn card(&self, id: &'static str) -> Stateful<Div> {
+        div().id(id).occlude().rounded_xl().bg(rgb(SIDE)).border_1().border_color(rgb(LINE)).shadow_lg().overflow_hidden()
+    }
+
+    fn shade(&self, card: impl IntoElement) -> Div {
+        div().absolute().inset_0().occlude().bg(rgba(0x0d1118b0)).flex().items_center().justify_center().child(card)
+    }
+
+    pub fn picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let query = self.pick.read(cx).value().trim().to_lowercase();
+        let mut shown: Vec<Chat> =
+            self.chats.iter().filter(|c| c.can_write && (query.is_empty() || c.name.to_lowercase().contains(&query))).cloned().collect();
+        shown.sort_by_key(|c| (!c.me, c.archived));
+        let count = shown.len();
+        let rows = uniform_list(
+            "targets",
+            count,
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|ix| {
+                        let chat = shown[ix].clone();
+                        div()
+                            .id(("target", chat.id as u64))
+                            .h(px(52.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .child(avatar(&chat, 36.))
+                            .child(div().min_w_0().truncate().text_sm().child(chat.name.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.x.picking = false;
+                                this.open_chat(chat.clone(), window, cx);
+                                this.compose.update(cx, |s, cx| s.focus(window, cx));
+                                cx.notify();
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        );
+        self.shade(
+            self.card("picker")
+                .w(px(360.))
+                .h(px(480.))
+                .flex()
+                .flex_col()
+                .child(div().px_4().pt_4().font_weight(FontWeight::SEMIBOLD).child("Кому переслать"))
+                .child(div().p_3().child(Input::new(&self.pick)))
+                .child(rows.flex_1())
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.drop_action(window, cx);
+                })),
+        )
+    }
+
+    pub fn confirm_delete(&mut self, ids: Vec<i32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let chat = self.open.unwrap_or(0);
+        // In channels and big groups a message has one copy for everybody.
+        let shared = own_numbers(chat);
+        let alone = self.chats.iter().any(|c| c.id == chat && c.me);
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.x.deleting = None;
+            cx.notify();
+        };
+        let button = |id: &'static str, label: &'static str, all: bool, cx: &mut Context<Self>| {
+            let ids = ids.clone();
+            Button::new(id).primary().label(label).on_click(cx.listener(move |this, _, _, cx| {
+                this.cmd(Cmd::Delete { chat, ids: ids.clone(), all });
+                close(this, cx);
+            }))
+        };
+        let title = if ids.len() > 1 { "Удалить эти сообщения?" } else { "Удалить это сообщение?" };
+        let card = self
+            .card("confirm")
+            .w(px(320.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().pb_2().text_sm().text_color(rgb(DIM)).child("Вернуть его будет нельзя."))
+            .when(!shared && !alone, |d| d.child(button("for-me", "Удалить только у меня", false, cx)))
+            .child(button("for-all", if alone { "Удалить" } else { "Удалить у всех" }, true, cx))
+            .child(Button::new("keep").ghost().label("Отмена").on_click(cx.listener(move |this, _, _, cx| close(this, cx))));
+        self.shade(card)
+    }
+
+    // ------------------------------------------------------------- folders
+
+    pub fn in_folder(&self) -> Vec<Chat> {
+        let chosen = self.x.folder.and_then(|id| self.x.folders.iter().find(|f| f.id == id));
+        match (chosen, self.x.folder) {
+            (Some(f), _) => {
+                let mut list: Vec<_> = self.chats.iter().filter(|c| f.has(c)).cloned().collect();
+                list.sort_by_key(|c| (f.place(c), -c.date()));
+                list
+            }
+            (None, Some(ARCHIVE)) => self.chats.iter().filter(|c| c.archived).cloned().collect(),
+            _ => self.chats.iter().filter(|c| !c.archived).cloned().collect(),
+        }
+    }
+
+    pub fn folder_tabs(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let archive = self.chats.iter().any(|c| c.archived);
+        if self.x.folders.is_empty() && !archive {
+            return None;
+        }
+        let count = |has: &dyn Fn(&Chat) -> bool| self.chats.iter().filter(|c| c.unread > 0 && !c.muted && has(c)).count();
+        let mut tabs = vec![(None, "Все".to_string(), count(&|c| !c.archived))];
+        tabs.extend(self.x.folders.iter().map(|f| (Some(f.id), f.name.clone(), count(&|c| f.has(c)))));
+        if archive {
+            tabs.push((Some(ARCHIVE), "Архив".into(), 0));
+        }
+        let row = div().id("folders").w_full().flex_none().px_2().pb_1().flex().gap_1().overflow_x_scroll();
+        Some(row.children(tabs.into_iter().enumerate().map(|(n, (id, name, unread))| {
+            let on = self.x.folder == id;
+            div()
+                .id(("folder", n))
+                .flex_none()
+                .h(px(28.))
+                .px_2()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_sm()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .text_color(rgb(if on { BLUE } else { DIM }))
+                .when(on, |d| d.bg(rgb(HOVER)))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(name)
+                .when(unread > 0, |d| d.child(div().text_xs().text_color(rgb(BLUE)).child(unread.to_string())))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.x.folder = id;
+                    this.chat_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }))
+        })))
     }
 
     // ----------------------------------------------------------- reactions
@@ -705,7 +935,7 @@ impl Strizh {
                     d.child(round_button("send-round", "send").on_click(cx.listener(|this, _, window, cx| this.send_round(window, cx))))
                 });
         }
-        let voice = empty && self.x.attached.is_empty();
+        let voice = empty && self.x.attached.is_empty() && self.x.forward.is_none() && self.x.editing.is_none();
         div().when(!self.x.attached.is_empty(), |d| d.child(self.attachments(cx))).child(
             div()
                 .p_3()

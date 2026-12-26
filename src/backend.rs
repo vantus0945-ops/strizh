@@ -8,6 +8,7 @@ use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError, tl};
 use grammers_mtsender::{SenderPool, UpdatesConfiguration};
+use grammers_session::Session;
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::{ChannelKind, PeerAuth, PeerId, PeerRef};
 use std::collections::HashMap;
@@ -51,6 +52,11 @@ pub enum Cmd {
     Round { chat: i64, temp: i32, path: PathBuf, reply_to: Option<i32> },
     Stickers,
     Gifs,
+    /// The comment, if any, goes first.
+    Forward { from: i64, ids: Vec<i32>, to: i64, comment: Option<(i32, String)> },
+    Edit { chat: i64, id: i32, text: String },
+    /// `all` also deletes for the other side.
+    Delete { chat: i64, ids: Vec<i32>, all: bool },
     /// `None` takes the reaction back.
     React { chat: i64, id: i32, emoji: Option<String> },
     /// The reactions this person uses most.
@@ -66,6 +72,8 @@ pub enum Event {
     /// With `min` Telegram does not say which reactions are mine.
     Reactions { chat: i64, id: i32, reactions: Vec<Reaction>, min: bool },
     Tops(Vec<String>),
+    Folders(Vec<Folder>),
+    Archived { chat: i64, archived: bool },
     Muted { chat: i64, muted: bool },
     Edited { chat: i64, message: Msg },
     /// Outside channels Telegram names only the messages, not the chat.
@@ -89,6 +97,8 @@ struct Known {
     photos: HashMap<i64, PhotoSize>,
     docs: HashMap<i64, Document>,
     thumbs: HashMap<i64, PhotoSize>,
+    /// Authors of forwarded messages.
+    names: HashMap<i64, String>,
     /// Plain emoji that stand for the custom ones.
     customs: HashMap<i64, String>,
     /// Whether people, groups and channels without their own settings are silent.
@@ -98,6 +108,7 @@ struct Known {
 #[derive(Clone)]
 struct Net {
     client: Client,
+    session: Arc<SqliteSession>,
     events: UnboundedSender<Event>,
     known: Arc<Mutex<Known>>,
     store: Store,
@@ -138,7 +149,7 @@ async fn work(
             known.refs.insert(id, PeerRef { id: peer, auth: PeerAuth::from_hash(auth) });
         }
     }
-    let net = Net { client, events, known: Arc::new(Mutex::new(known)), store, downloads: Arc::new(Semaphore::new(4)) };
+    let net = Net { client, session, events, known: Arc::new(Mutex::new(known)), store, downloads: Arc::new(Semaphore::new(4)) };
 
     let mut wait = 1;
     let authorized = loop {
@@ -260,15 +271,14 @@ impl Net {
                 self.known.lock().unwrap().quiet[n] = muted(&s).unwrap_or(false);
             }
         }
+        self.folders().await;
         let mut chats = Vec::new();
         let mut iter = self.client.iter_dialogs();
         while let Some(dialog) = iter.next().await? {
             let tl::enums::Dialog::Dialog(raw) = &dialog.raw else { continue };
-            if raw.folder_id == Some(1) {
-                continue; // archive
-            }
             let mut chat = self.chat(&dialog.peer, dialog.peer_ref()).await;
-            chat.pinned = raw.pinned;
+            chat.archived = raw.folder_id == Some(1);
+            chat.pinned = raw.pinned && !chat.archived;
             chat.unread = raw.unread_count;
             chat.read_out = raw.read_outbox_max_id;
             chat.muted = muted(&raw.notify_settings).unwrap_or(chat.muted);
@@ -277,7 +287,7 @@ impl Net {
             if chats.len() == 100 {
                 self.send(Event::Chats(chats.clone())); // the first screen does not wait for the rest
             }
-            if chats.len() >= 400 {
+            if chats.len() >= 500 {
                 break;
             }
         }
@@ -316,8 +326,13 @@ impl Net {
             last: None,
             avatar: path.filter(|p| p.exists()),
             has_avatar: photo.is_some(),
+            contact: matches!(peer, Peer::User(u) if u.contact()),
+            archived: false,
         };
         let mut known = self.known.lock().unwrap();
+        if !me {
+            known.names.insert(id, chat.name.clone());
+        }
         known.refs.insert(id, reference);
         if let Some(photo) = photo {
             known.avatars.insert(id, photo);
@@ -386,8 +401,135 @@ impl Net {
                 tl::enums::Message::Message(tl::types::Message { reactions: Some(r), .. }) => self.reactions(r).0,
                 _ => vec![],
             },
+            forwarded: m.forward_header().map(|h| {
+                let tl::enums::MessageFwdHeader::Header(h) = h;
+                let id = h.from_id.map_or(0, dialog_id);
+                let name = h.from_name.or_else(|| self.known.lock().unwrap().names.get(&id).cloned());
+                Origin { id, name: name.unwrap_or_default() }
+            }),
             sending: Sending::No,
         }
+    }
+
+    /// Finds out who wrote forwarded messages. They are already on the screen and get their names later.
+    async fn authors(&self, chat: i64, messages: Vec<Msg>) {
+        for mut m in messages {
+            let Some(origin) = m.forwarded.as_mut().filter(|o| o.name.is_empty() && o.id != 0) else { continue };
+            let known = self.known.lock().unwrap().names.get(&origin.id).cloned();
+            origin.name = match known {
+                Some(name) => name,
+                None => {
+                    let Some(id) = PeerId::from_bot_api_dialog_id(origin.id) else { continue };
+                    let Ok(Some(reference)) = self.session.peer_ref(id).await else { continue };
+                    let Ok(peer) = self.client.resolve_peer(reference).await else { continue };
+                    let name = match &peer {
+                        Peer::User(u) => u.full_name(),
+                        p => p.name().unwrap_or_default().to_string(),
+                    };
+                    self.known.lock().unwrap().names.insert(origin.id, name.clone());
+                    name
+                }
+            };
+            self.send(Event::Edited { chat, message: m });
+        }
+    }
+
+    async fn folders(&self) {
+        let Ok(tl::enums::messages::DialogFilters::Filters(all)) =
+            self.client.invoke(&tl::functions::messages::GetDialogFilters {}).await
+        else {
+            return;
+        };
+        let ids = |peers: &[tl::enums::InputPeer]| -> Vec<i64> {
+            use tl::enums::InputPeer as P;
+            let id = |p: &P| match p {
+                P::PeerSelf => Some(0),
+                P::User(u) => Some(u.user_id),
+                P::Chat(c) => Some(-c.chat_id),
+                P::Channel(c) => Some(channel_id(c.channel_id)),
+                _ => None,
+            };
+            peers.iter().filter_map(id).collect()
+        };
+        let name = |t: &tl::enums::TextWithEntities| {
+            let tl::enums::TextWithEntities::Entities(t) = t;
+            t.text.clone()
+        };
+        let folders = all.filters.iter().filter_map(|f| match f {
+            tl::enums::DialogFilter::Filter(f) => Some(Folder {
+                id: f.id,
+                name: name(&f.title),
+                contacts: f.contacts,
+                strangers: f.non_contacts,
+                groups: f.groups,
+                channels: f.broadcasts,
+                bots: f.bots,
+                skip_muted: f.exclude_muted,
+                skip_read: f.exclude_read,
+                skip_archived: f.exclude_archived,
+                pinned: ids(&f.pinned_peers),
+                include: ids(&f.include_peers),
+                exclude: ids(&f.exclude_peers),
+            }),
+            tl::enums::DialogFilter::Chatlist(f) => Some(Folder {
+                id: f.id,
+                name: name(&f.title),
+                pinned: ids(&f.pinned_peers),
+                include: ids(&f.include_peers),
+                ..Default::default()
+            }),
+            tl::enums::DialogFilter::Default => None,
+        });
+        self.send(Event::Folders(folders.collect()));
+    }
+
+    async fn say(&self, chat: i64, temp: i32, text: String, reply_to: Option<i32>) -> bool {
+        let message = InputMessage::new().text(text).reply_to(reply_to).link_preview(true);
+        let result = self.post(chat, message).await;
+        let ok = result.is_ok();
+        self.sent(chat, temp, result);
+        ok
+    }
+
+    async fn forward(&self, from: i64, ids: &[i32], to: i64) -> Res<()> {
+        let (source, target) = (self.peer(from).ok_or("чат не найден")?, self.peer(to).ok_or("чат не найден")?);
+        let done = self.client.forward_messages(target, ids, source).await?;
+        let messages: Vec<_> = done.iter().flatten().map(|m| self.message(m)).collect();
+        if messages.len() < ids.len() {
+            self.send(Event::Error("Часть сообщений не переслалась".into()));
+        }
+        for message in messages.clone() {
+            self.send(Event::New { chat: to, message, info: None, silent: true });
+        }
+        self.authors(to, messages).await;
+        Ok(())
+    }
+
+    /// The window already shows the new text. Whatever happens, it then gets what Telegram has.
+    async fn edit(&self, chat: i64, id: i32, text: String) -> Res<()> {
+        let peer = self.peer(chat).ok_or("чат не найден")?;
+        let old = self.client.get_messages_by_id(peer, &[id]).await?.into_iter().flatten().next().ok_or("сообщение не найдено")?;
+        let entities: Vec<_> = old.fmt_entities().into_iter().flatten().filter_map(|e| shifted(e, old.text(), &text)).collect();
+        let result = self.client.edit_message(peer, id, InputMessage::new().text(text).fmt_entities(entities).link_preview(true)).await;
+        let now = self.client.get_messages_by_id(peer, &[id]).await.ok().and_then(|m| m.into_iter().flatten().next()).unwrap_or(old);
+        let mut message = self.message(&now);
+        self.customs(std::iter::once(&mut message.reactions)).await;
+        self.send(Event::Edited { chat, message });
+        match result {
+            Err(e) if !e.to_string().contains("MESSAGE_NOT_MODIFIED") => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn delete(&self, chat: i64, ids: Vec<i32>, all: bool) -> Res<()> {
+        let peer = self.peer(chat).ok_or("чат не найден")?;
+        if all || own_numbers(chat) {
+            self.client.delete_messages(peer, &ids).await?;
+        } else {
+            self.client.invoke(&tl::functions::messages::DeleteMessages { revoke: false, id: ids.clone() }).await?;
+        }
+        self.send(Event::Deleted { channel: own_numbers(chat).then_some(chat), ids });
+        Ok(())
     }
 
     fn reactions(&self, all: &tl::enums::MessageReactions) -> (Vec<Reaction>, bool) {
@@ -681,6 +823,14 @@ impl Net {
                 tl::enums::Update::ReadChannelInbox(u) => {
                     self.send(Event::ReadIn { chat: channel_id(u.channel_id), unread: u.still_unread_count })
                 }
+                tl::enums::Update::DialogFilter(_) | tl::enums::Update::DialogFilters | tl::enums::Update::DialogFilterOrder(_) => {
+                    self.folders().await
+                }
+                tl::enums::Update::FolderPeers(u) => {
+                    for tl::enums::FolderPeer::Peer(p) in u.folder_peers {
+                        self.send(Event::Archived { chat: dialog_id(p.peer), archived: p.folder_id == 1 });
+                    }
+                }
                 tl::enums::Update::NotifySettings(u) => match u.peer {
                     tl::enums::NotifyPeer::Peer(p) => {
                         let chat = dialog_id(p.peer);
@@ -714,17 +864,18 @@ impl Net {
             Cmd::Open(chat) => self.load(chat, 0).await,
             Cmd::Older(chat, before) => self.load(chat, before).await,
             Cmd::Send { chat, temp, text, reply_to } => {
-                let result = match self.peer(chat) {
-                    Some(peer) => self
-                        .client
-                        .send_message(peer, InputMessage::new().text(text).reply_to(reply_to))
-                        .await
-                        .map(|m| self.message(&m))
-                        .map_err(|e| explain(&e.to_string())),
-                    None => Err("Чат не найден".into()),
-                };
-                self.send(Event::Sent { chat, temp, result });
+                self.say(chat, temp, text, reply_to).await;
             }
+            Cmd::Forward { from, ids, to, comment } => {
+                if let Some((temp, text)) = comment
+                    && !self.say(to, temp, text, None).await
+                {
+                    return;
+                }
+                self.failed(self.forward(from, &ids, to).await);
+            }
+            Cmd::Edit { chat, id, text } => self.failed(self.edit(chat, id, text).await),
+            Cmd::Delete { chat, ids, all } => self.failed(self.delete(chat, ids, all).await),
             Cmd::Attach { chat, temp, paths, text, reply_to } => {
                 self.sent(chat, temp, self.attach(chat, paths, text, reply_to).await);
             }
@@ -754,9 +905,7 @@ impl Net {
                 self.sent(chat, temp, result);
             }
             Cmd::React { chat, id, emoji } => {
-                if let Err(e) = self.react(chat, id, emoji).await {
-                    self.send(Event::Error(explain(&e.to_string())));
-                }
+                self.failed(self.react(chat, id, emoji).await);
             }
             Cmd::Tops => {
                 let request = tl::functions::messages::GetTopReactions { limit: 40, hash: 0 };
@@ -845,9 +994,18 @@ impl Net {
         }
     }
 
+    fn failed(&self, result: Res<()>) {
+        if let Err(e) = result {
+            self.send(Event::Error(explain(&e.to_string())));
+        }
+    }
+
     async fn load(&self, chat: i64, before: i32) {
         match self.history(chat, before).await {
-            Ok((messages, end)) => self.send(Event::History { chat, messages, older: before != 0, end }),
+            Ok((messages, end)) => {
+                self.send(Event::History { chat, messages: messages.clone(), older: before != 0, end });
+                self.authors(chat, messages).await;
+            }
             Err(e) => {
                 self.send(Event::HistoryFailed(chat));
                 self.send(Event::Error(explain(&e.to_string())));
@@ -881,6 +1039,23 @@ fn quiet_ix(kind: Kind) -> usize {
         Kind::Group => 1,
         Kind::Channel => 2,
     }
+}
+
+/// Moves formatting to its place in the edited text.
+fn shifted(e: &tl::enums::MessageEntity, old: &str, new: &str) -> Option<tl::enums::MessageEntity> {
+    use tl::enums::MessageEntity as E;
+    let (offset, length) = moved(old, new, e.offset(), e.length())?;
+    let mut e = e.clone();
+    macro_rules! place {
+        ($($kind:ident)*) => {
+            match &mut e {
+                $(E::$kind(x) => (x.offset, x.length) = (offset, length),)*
+                _ => return None, // links, mentions and the like are found by the server itself
+            }
+        };
+    }
+    place!(Bold Italic Code Pre TextUrl MentionName Underline Strike Spoiler CustomEmoji Blockquote);
+    Some(e)
 }
 
 fn private(path: &std::path::Path) {
@@ -992,6 +1167,10 @@ fn explain(error: &str) -> String {
         ("REACTION_INVALID", "В этом чате такая реакция не разрешена"),
         ("REACTIONS_TOO_MANY", "На этом сообщении уже слишком много разных реакций"),
         ("PREMIUM_ACCOUNT_REQUIRED", "Для этого нужен Telegram Premium"),
+        ("CHAT_FORWARDS_RESTRICTED", "В этом чате запрещено пересылать сообщения"),
+        ("MESSAGE_EDIT_TIME_EXPIRED", "Это сообщение уже поздно менять"),
+        ("MESSAGE_AUTHOR_REQUIRED", "Менять можно только свои сообщения"),
+        ("MESSAGE_DELETE_FORBIDDEN", "Это сообщение нельзя удалить"),
         ("PEER_FLOOD", "Telegram ограничил тебе отправку сообщений"),
         ("AUTH_KEY_UNREGISTERED", "Сеанс завершён. Войди заново"),
     ];

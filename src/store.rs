@@ -1,6 +1,6 @@
 //! Files on disk: keys, the session, and a small cache that makes the window useful before the network answers.
 
-use crate::model::{Chat, File, Msg};
+use crate::model::{Chat, File, Folder, Msg};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs;
 use std::io::Write;
@@ -65,6 +65,14 @@ impl Store {
 
     pub fn save_chats(&self, chats: &[Chat]) {
         write(&self.dir.join("chats.json"), &chats[..chats.len().min(CACHED_CHATS)]);
+    }
+
+    pub fn folders(&self) -> Vec<Folder> {
+        read(&self.dir.join("folders.json")).unwrap_or_default()
+    }
+
+    pub fn save_folders(&self, folders: &[Folder]) {
+        write(&self.dir.join("folders.json"), folders);
     }
 
     pub fn messages(&self, chat: i64) -> Vec<Msg> {

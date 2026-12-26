@@ -29,11 +29,66 @@ pub struct Chat {
     pub last: Option<Msg>,
     pub avatar: Option<PathBuf>,
     pub has_avatar: bool,
+    #[serde(default)]
+    pub contact: bool,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 impl Chat {
     pub fn date(&self) -> i64 {
         self.last.as_ref().map_or(0, |m| m.date)
+    }
+}
+
+/// Chats outside of basic groups and private ones number their messages on their own.
+pub fn own_numbers(chat: i64) -> bool {
+    chat <= -1_000_000_000_000
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: i32,
+    pub name: String,
+    pub contacts: bool,
+    pub strangers: bool,
+    pub groups: bool,
+    pub channels: bool,
+    pub bots: bool,
+    pub skip_muted: bool,
+    pub skip_read: bool,
+    pub skip_archived: bool,
+    /// Numbers of chats; zero stands for the saved messages.
+    pub pinned: Vec<i64>,
+    pub include: Vec<i64>,
+    pub exclude: Vec<i64>,
+}
+
+impl Folder {
+    pub fn has(&self, c: &Chat) -> bool {
+        let listed = |list: &[i64]| list.contains(&c.id) || (c.me && list.contains(&0));
+        if listed(&self.pinned) || listed(&self.include) {
+            return true;
+        }
+        if listed(&self.exclude)
+            || (self.skip_muted && c.muted)
+            || (self.skip_read && c.unread == 0)
+            || (self.skip_archived && c.archived)
+        {
+            return false;
+        }
+        match c.kind {
+            Kind::User if c.contact || c.me => self.contacts,
+            Kind::User => self.strangers,
+            Kind::Bot => self.bots,
+            Kind::Group => self.groups,
+            Kind::Channel => self.channels,
+        }
+    }
+
+    /// Chats pinned in the folder go first, in their own order.
+    pub fn place(&self, c: &Chat) -> usize {
+        self.pinned.iter().position(|id| *id == c.id || (*id == 0 && c.me)).unwrap_or(usize::MAX)
     }
 }
 
@@ -77,6 +132,14 @@ pub struct File {
     pub ext: String,
     /// Heights from 0 to 31, only for voice messages.
     pub wave: Vec<u8>,
+}
+
+/// Where a forwarded message was first written.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    /// Zero when the author hides the account.
+    pub id: i64,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +206,8 @@ pub struct Msg {
     pub album: Option<i64>,
     #[serde(default)]
     pub reactions: Vec<Reaction>,
+    #[serde(default)]
+    pub forwarded: Option<Origin>,
     pub sending: Sending,
 }
 
@@ -166,6 +231,25 @@ pub fn album(messages: &[Msg], ix: usize) -> Range<usize> {
     let to = ix + messages[ix..].iter().take_while(same).count();
     let visual = |m: &Msg| m.photo.is_some() || m.file.as_ref().is_some_and(|f| f.kind == FileKind::Video);
     if messages[from..to].iter().all(visual) { from..to } else { ix..ix + 1 }
+}
+
+/// Where a piece of the old text is in the edited one. Counts in UTF-16 units.
+pub fn moved(old: &str, new: &str, offset: i32, length: i32) -> Option<(i32, i32)> {
+    let (old, new): (Vec<u16>, Vec<u16>) = (old.encode_utf16().collect(), new.encode_utf16().collect());
+    let most = old.len().min(new.len());
+    let head = (0..most).take_while(|i| old[*i] == new[*i]).count();
+    let tail = (0..most - head).take_while(|i| old[old.len() - 1 - i] == new[new.len() - 1 - i]).count();
+    let (after, shift) = (old.len() - tail, new.len() as i32 - old.len() as i32);
+    let place = |at: usize, start: bool| match at {
+        at if at < head || (at == head && (!start || head < after)) => at as i32,
+        at if at >= after => at as i32 + shift,
+        _ if start => after as i32 + shift,
+        _ => head as i32,
+    };
+    let (a, b) = (offset.max(0) as usize, (offset + length).max(0) as usize);
+    // A piece that starts inside of the change but goes on after it keeps only its tail.
+    let (from, to) = (place(a, true), place(b.min(old.len()), false));
+    (to > from).then_some((from, to - from))
 }
 
 /// Telegram counts text in UTF-16 units, Rust in bytes.
@@ -241,5 +325,30 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(colored("❤"), "❤\u{fe0f}");
         assert_eq!(colored("👍"), "👍");
+    }
+
+    #[test]
+    fn formatting_follows_an_edit() {
+        // "bold" at 4..8
+        let was = "one bold end";
+        assert_eq!(moved(was, "one two bold end", 4, 4), Some((8, 4)));
+        assert_eq!(moved(was, "one bold end!", 4, 4), Some((4, 4)));
+        assert_eq!(moved(was, "one boXld end", 4, 4), Some((4, 5)));
+        assert_eq!(moved(was, "new", 4, 4), None);
+        assert_eq!(moved(was, was, 4, 4), Some((4, 4)));
+        assert_eq!(moved("👋 bold", "👋👋 bold", 3, 4), Some((5, 4)));
+    }
+
+    #[test]
+    fn folders_choose_chats() {
+        let all = crate::demo::chats(0);
+        let (person, group) = (all.iter().find(|c| c.kind == Kind::User).unwrap(), all.iter().find(|c| c.kind == Kind::Group).unwrap());
+        let mut f = Folder { groups: true, ..Default::default() };
+        assert!(f.has(group) && !f.has(person));
+        f.include.push(person.id);
+        f.exclude.push(group.id);
+        assert!(!f.has(group) && f.has(person));
+        let me = Chat { me: true, ..person.clone() };
+        assert!(Folder { pinned: vec![0], ..Default::default() }.has(&me));
     }
 }
