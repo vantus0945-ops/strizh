@@ -6,7 +6,9 @@ mod demo;
 mod extras;
 mod media;
 mod model;
+mod motion;
 mod notify;
+mod pages;
 mod store;
 mod ui;
 

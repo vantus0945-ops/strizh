@@ -5497,6 +5497,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-video-toolbox"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05bf9a3c14831a7d9641b0d81d87dd913ee238a012b2fde27db5a84b56f5df3e"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+]
+
+[[package]]
 name = "object"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6365,6 +6382,19 @@ name = "rangemap"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
+
+[[package]]
+name = "rasterlottie"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecda322540a2e6cefcc947fb2f966c093bf65908f41108fd96c2c2491ebd2295"
+dependencies = [
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tiny-skia",
+]
 
 [[package]]
 name = "rav1e"
@@ -7399,6 +7429,7 @@ dependencies = [
  "chrono",
  "dispatch2",
  "emojis",
+ "flate2",
  "gpui-kit",
  "grammers-client",
  "grammers-mtsender",
@@ -7414,6 +7445,8 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "objc2-video-toolbox",
+ "rasterlottie",
  "serde",
  "serde_json",
  "tokio",

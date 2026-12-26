@@ -1,20 +1,21 @@
 //! The window: chats on the left, one conversation on the right.
 
-use crate::backend::{Auth, Cmd, Event};
-use crate::extras::{Extras, fit};
+use crate::backend::{Auth, Change, Cmd, Event};
+use crate::extras::{Extras, fit, icon, round_button};
 use crate::model::{Style, *};
 use crate::notify::Notifier;
+use crate::pages::{Pages, now, online, only_emoji, short_count, with_menu};
 use crate::store::Store;
 use chrono::{Datelike, Local, TimeZone};
 use gpui_kit::component::{Disableable, Theme};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub const BG: u32 = 0x161c26;
@@ -55,11 +56,15 @@ pub fn bind(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
-struct Conv {
-    messages: Vec<Msg>,
+pub struct Conv {
+    pub messages: Vec<Msg>,
+    /// The first message of the chat is loaded.
     end: bool,
-    loading: bool,
-    fresh: bool,
+    /// The last one is loaded. Not so after a jump into the past.
+    pub tail: bool,
+    pub loading: bool,
+    /// Telegram has answered, it is not only the copy from the disk.
+    pub fresh: bool,
 }
 
 pub struct Strizh {
@@ -68,9 +73,9 @@ pub struct Strizh {
     auth: Auth,
     pub chats: Vec<Chat>,
     found: Vec<Chat>,
-    convs: HashMap<i64, Conv>,
+    pub convs: HashMap<i64, Conv>,
     pub open: Option<i64>,
-    list: ListState,
+    pub list: ListState,
     search: Entity<InputState>,
     pub compose: Entity<TextareaState>,
     login: Entity<InputState>,
@@ -82,8 +87,18 @@ pub struct Strizh {
     pub temp: i32,
     pub active: bool,
     demo: bool,
-    dirty: bool,
+    pub dirty: bool,
     pub x: Extras,
+    pub p: Pages,
+    /// The chat whose profile is open on the right.
+    pub side: Option<i64>,
+    /// Search inside of the chat.
+    pub look: Entity<InputState>,
+    /// The name of a folder or a group.
+    pub name: Entity<InputState>,
+    /// The text a moment ago: a draft is saved when the typing stops.
+    rest: String,
+    here: Instant,
     /// Search in the list for forwarding.
     pub pick: Entity<InputState>,
     pub chat_scroll: UniformListScrollHandle,
@@ -106,7 +121,14 @@ impl Strizh {
         let compose = cx.new(|cx| TextareaState::new(window, cx).placeholder("Сообщение").auto_grow(1, 8).submit_on_enter(true));
         let login = cx.new(|cx| InputState::new(window, cx));
         let pick = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск"));
+        let look = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск в этом чате"));
+        let name = cx.new(|cx| InputState::new(window, cx));
         let subs = vec![
+            cx.subscribe_in(&look, window, |this, _, e: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { shift, .. } = e {
+                    this.search_step(*shift, cx);
+                }
+            }),
             cx.subscribe_in(&search, window, |this, _, e: &InputEvent, _, cx| {
                 if matches!(e, InputEvent::Change) {
                     this.search_changed(cx);
@@ -118,8 +140,16 @@ impl Strizh {
                 }
             }),
             cx.subscribe_in(&compose, window, |this, _, e: &InputEvent, window, cx| {
-                if matches!(e, InputEvent::PressEnter { shift: false, .. }) {
-                    this.submit(window, cx);
+                match e {
+                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                    InputEvent::Change => {
+                        let text = this.compose.read(cx).value().trim().to_string();
+                        let draft = this.open.and_then(|id| this.chat(id)).is_some_and(|c| c.draft == text);
+                        if !text.is_empty() && !draft {
+                            this.typed();
+                        }
+                    }
+                    _ => {}
                 }
             }),
             cx.subscribe_in(&login, window, |this, _, e: &InputEvent, _, cx| {
@@ -128,7 +158,16 @@ impl Strizh {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                this.active = window.is_window_active();
+                let was = std::mem::replace(&mut this.active, window.is_window_active());
+                if was != this.active && this.auth == Auth::Ready {
+                    this.here = Instant::now();
+                    this.cmd(Cmd::Here(this.active));
+                }
+                if this.active {
+                    this.animate(window, cx);
+                } else {
+                    this.keep_draft(cx);
+                }
                 this.mark_read(cx);
             }),
         ];
@@ -168,7 +207,18 @@ impl Strizh {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
-                if this.update(cx, |this, cx| this.save(cx)).is_err() {
+                let done = this.update(cx, |this, cx| {
+                    let text = this.compose.read(cx).value().to_string();
+                    if std::mem::replace(&mut this.rest, text.clone()) == text {
+                        this.keep_draft(cx);
+                    }
+                    if this.active && this.auth == Auth::Ready && this.here.elapsed() > Duration::from_secs(100) {
+                        this.here = Instant::now();
+                        this.cmd(Cmd::Here(true));
+                    }
+                    this.save(cx);
+                });
+                if done.is_err() {
                     break;
                 }
             }
@@ -198,6 +248,12 @@ impl Strizh {
             demo,
             dirty: false,
             x: Extras { folders, ..Default::default() },
+            p: Pages::default(),
+            side: None,
+            look,
+            name,
+            rest: String::new(),
+            here: Instant::now(),
             pick,
             chat_scroll: UniformListScrollHandle::new(),
             notifier,
@@ -256,20 +312,169 @@ impl Strizh {
                 }
                 if auth == Auth::Ready {
                     self.cmd(Cmd::Tops);
+                    self.cmd(Cmd::Stories);
+                    self.cmd(Cmd::Here(self.active));
                 }
                 self.auth = auth;
             }
             Event::Chats(chats) => {
+                // A channel that is only being looked at is not in the list.
+                let guest = self.open.and_then(|id| self.chat(id)).filter(|c| chats.iter().all(|n| n.id != c.id)).cloned();
                 self.chats = chats;
+                self.chats.extend(guest);
                 self.asked.clear();
                 self.changed();
             }
             Event::History { chat, messages, older, end } => self.history(chat, messages, older, end, cx),
             Event::HistoryFailed(chat) => {
+                let jumped = self.open == Some(chat) && self.p.jump.take().is_some();
                 if let Some(c) = self.convs.get_mut(&chat) {
-                    c.loading = false;
+                    c.loading = jumped && !c.fresh;
+                    if c.loading {
+                        self.cmd(Cmd::Open(chat)); // its answer was put aside for the jump
+                    }
                 }
             }
+            Event::Newer { chat, messages, end } => {
+                if let Some(conv) = self.convs.get_mut(&chat).filter(|c| !c.tail) {
+                    conv.loading = false;
+                    conv.tail = end;
+                    let last = conv.messages.iter().map(|m| m.id).max().unwrap_or(0);
+                    let from = conv.messages.len();
+                    conv.messages.extend(messages.into_iter().filter(|m| m.id > last));
+                    let n = conv.messages.len();
+                    if self.open == Some(chat) && n > from {
+                        self.list.splice(from..from, n - from);
+                        self.list.remeasure_items(album(&conv.messages, from.saturating_sub(1)));
+                    }
+                }
+            }
+            Event::Around { chat, id, messages, start, end } => {
+                let current = self.open == Some(chat);
+                if let Some(conv) = self.convs.get_mut(&chat).filter(|_| current && self.p.jump == Some(id)) {
+                    conv.messages = messages;
+                    (conv.end, conv.tail, conv.loading, conv.fresh) = (start, end, false, true);
+                    self.list.reset(conv.messages.len());
+                    self.p.jump = None;
+                    self.jump(id, cx);
+                }
+            }
+            Event::Profile(mut p) => {
+                if self.open == Some(p.chat) {
+                    if let Some(old) = self.p.profile.take().filter(|o| o.chat == p.chat && p.people.is_empty()) {
+                        p.people = old.people;
+                    }
+                    self.p.profile = Some(p);
+                }
+            }
+            Event::Shared { chat, kind, messages, more, end } => {
+                if self.open == Some(chat) && self.p.tab == Some(kind) {
+                    if !more {
+                        self.p.shared.clear();
+                    }
+                    self.p.shared.extend(messages);
+                    self.p.shared_end = end;
+                    self.p.loading = false;
+                }
+            }
+            Event::Hits { chat, text, messages } => {
+                if self.open == Some(chat)
+                    && let Some(s) = self.p.search.as_mut().filter(|s| s.done == text)
+                {
+                    (s.hits, s.at) = (messages, 0);
+                    if let Some(id) = s.hits.first().map(|m| m.id) {
+                        self.jump(id, cx);
+                    }
+                }
+            }
+            Event::Pins { chat, messages } => {
+                if self.open == Some(chat) {
+                    (self.p.pins, self.p.pin_at) = (messages, 0);
+                }
+            }
+            Event::Repinned(chat) => {
+                if self.open == Some(chat) {
+                    self.cmd(Cmd::Pins(chat));
+                }
+            }
+            Event::Typing { chat, who, what } => self.typing(chat, who, what, cx),
+            Event::Seen { user, seen } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == user && !c.me && c.kind == Kind::User) {
+                    c.seen = seen;
+                }
+            }
+            Event::Pinned { chat, on } => {
+                if let Some(ix) = self.chats.iter().position(|c| c.id == chat) {
+                    // The newest pinned chat becomes the first one, as in the other apps.
+                    let mut c = self.chats.remove(ix);
+                    c.pinned = on;
+                    self.chats.insert(0, c);
+                    self.changed();
+                }
+            }
+            Event::Marked { chat, on } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                    c.marked = on;
+                    self.dirty = true;
+                }
+            }
+            Event::Draft { chat, text } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                    let old = std::mem::replace(&mut c.draft, text.clone());
+                    self.dirty = true;
+                    // What is being written here is not replaced by what was written elsewhere.
+                    if self.open == Some(chat) && self.x.editing.is_none() && self.compose.read(cx).value().trim() == old {
+                        self.compose.update(cx, |s, cx| s.set_value(text, window, cx));
+                    }
+                }
+            }
+            Event::Left(chat) => {
+                self.chats.retain(|c| c.id != chat);
+                self.convs.remove(&chat);
+                self.notifier.clear(chat);
+                if self.open == Some(chat) {
+                    self.leave_chat(window, cx);
+                    (self.open, self.side) = (None, None);
+                    self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                self.changed();
+            }
+            Event::Answer { text, url } => {
+                if !text.is_empty() {
+                    self.tell(text, cx);
+                }
+                if let Some(url) = url {
+                    let then = crate::pages::Then::Link(url.clone());
+                    self.p.ask = Some(crate::pages::Ask { title: "Открыть ссылку?".into(), text: url, yes: "Открыть", then });
+                }
+            }
+            Event::Poll { poll, min } => {
+                for (chat, conv) in &mut self.convs {
+                    for (ix, m) in conv.messages.iter_mut().enumerate() {
+                        if let Some(p) = m.poll.as_mut().filter(|p| p.id == poll.id) {
+                            p.count(&poll, min);
+                            if self.open == Some(*chat) {
+                                self.list.remeasure_items(ix..ix + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Go(mut chat, id) => {
+                if let Some(old) = self.chats.iter_mut().find(|c| c.id == chat.id) {
+                    // The name search knows less about a chat than the list does.
+                    (chat.last, chat.unread, chat.read_out) = (old.last.take(), old.unread, old.read_out);
+                    (chat.pinned, chat.archived, chat.muted) = (old.pinned, old.archived, old.muted);
+                    (chat.avatar, chat.draft, chat.marked) = (old.avatar.take(), std::mem::take(&mut old.draft), old.marked);
+                    *old = chat.clone();
+                }
+                self.dirty = true;
+                self.open_chat(chat, window, cx);
+                if let Some(id) = id {
+                    self.jump(id, cx);
+                }
+            }
+            Event::Stories(list) => self.p.stories = list,
             Event::New { chat, message, info, silent } => self.new_message(chat, message, info, silent, cx),
             Event::Reactions { chat, id, mut reactions, min } => {
                 if let Some(mut m) = self.find(chat, id) {
@@ -361,9 +566,10 @@ impl Strizh {
             Event::Stickers(sets) => self.x.stickers = sets,
             Event::Gifs(gifs) => self.x.gifs = gifs,
             Event::PhotoReady => {} // drawing again is enough, the file is there
-            Event::Found { query, chats } => {
+            Event::Found { query, chats, messages } => {
                 if self.search.read(cx).value().trim() == query {
                     self.found = chats;
+                    self.p.hits = messages.into_iter().filter(|(id, _)| self.chat(*id).is_some()).collect();
                 }
             }
             Event::Error(text) => {
@@ -415,6 +621,10 @@ impl Strizh {
                 }
             }
         } else {
+            if !conv.tail || (current && self.p.jump.is_some()) {
+                conv.loading = current && self.p.jump.is_some();
+                return; // the window has gone to another part of the chat meanwhile
+            }
             // The cache gives the first look, the server has the last word.
             let from = page.first().map_or(0, |m| m.id);
             let pending: Vec<_> = conv.messages.iter().filter(|m| m.id < 0).cloned().collect();
@@ -423,8 +633,21 @@ impl Strizh {
             conv.end = end || from == 0;
             conv.fresh = true;
             let n = conv.messages.len();
+            if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                if c.last.is_none() {
+                    c.last = conv.messages.last().cloned();
+                }
+                let new = conv.messages.iter().enumerate().filter(|(_, m)| !m.out).rev().take(c.unread.max(0) as usize).last();
+                if current && c.unread > 0 {
+                    self.p.news = new.map(|(ix, _)| conv.messages[album(&conv.messages, ix).start].id);
+                }
+            }
             if current {
                 self.list.reset(n);
+                let first = self.p.news.and_then(|id| conv.messages.iter().position(|m| m.id == id));
+                if let Some(ix) = first {
+                    self.list.scroll_to(ListOffset { item_ix: ix.saturating_sub(1), offset_in_item: px(0.) });
+                }
             }
             self.dirty = true;
             self.mark_read(cx);
@@ -433,6 +656,9 @@ impl Strizh {
 
     fn new_message(&mut self, chat: i64, message: Msg, info: Option<Chat>, silent: bool, cx: &mut Context<Self>) {
         let seen = self.open == Some(chat) && self.active;
+        if !message.out {
+            self.p.typing.remove(&chat);
+        }
         match self.chats.iter_mut().find(|c| c.id == chat) {
             Some(c) => {
                 if c.last.as_ref().is_none_or(|l| l.id != message.id) && !message.out && !seen {
@@ -461,6 +687,7 @@ impl Strizh {
             self.notifier.show(chat, &c.name, &preview(c, &message), !silent);
         }
         if let Some(conv) = self.convs.get_mut(&chat)
+            && conv.tail
             && conv.messages.iter().all(|m| m.id != message.id)
         {
             conv.messages.push(message);
@@ -533,8 +760,11 @@ impl Strizh {
             && self.active
             && self.convs.get(&id).is_some_and(|c| c.fresh)
             && let Some(c) = self.chats.iter_mut().find(|c| c.id == id)
-            && c.unread > 0
+            && (c.unread > 0 || c.marked)
         {
+            if std::mem::take(&mut c.marked) {
+                let _ = self.cmds.send(Cmd::Change(id, Change::Unread(false)));
+            }
             c.unread = 0;
             self.dirty = true;
             self.notifier.clear(id);
@@ -553,9 +783,13 @@ impl Strizh {
             self.chats.push(chat); // found by search
             self.changed();
         }
+        self.keep_draft(cx);
         self.save(cx);
         self.leave_chat(window, cx);
         self.open = Some(id);
+        let old = std::mem::take(&mut self.p);
+        // These do not belong to one chat.
+        self.p = Pages { typing: old.typing, stories: old.stories, hits: old.hits, answer: old.answer, ..Default::default() };
         self.reply = None;
         // A few recent conversations stay in memory, the rest are read from disk again.
         if self.convs.len() > 12 {
@@ -564,23 +798,49 @@ impl Strizh {
         let conv = self.convs.entry(id).or_insert_with(|| Conv {
             messages: self.store.messages(id),
             end: false,
+            tail: true,
             loading: false,
             fresh: false,
         });
+        if !conv.tail {
+            // It was left somewhere in the past. A chat always opens at its end.
+            conv.messages = self.store.messages(id);
+            (conv.end, conv.tail) = (false, true);
+        }
+        conv.fresh = false;
         conv.loading = true;
         self.list = ListState::new(conv.messages.len(), ListAlignment::Bottom, px(600.));
         let this = cx.weak_entity();
         self.list.set_scroll_handler(move |e, _, cx| {
-            if e.visible_range.start < 12 {
-                let this = this.clone();
-                cx.defer(move |cx| {
-                    let _ = this.update(cx, |this, _| this.load_older());
+            let (old, new, far) = (e.visible_range.start < 12, e.visible_range.end + 12 > e.count, e.visible_range.end + 6 < e.count);
+            let this = this.clone();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if old {
+                        this.load_older();
+                    }
+                    if new {
+                        this.load_newer();
+                    }
+                    let far = far || this.open.and_then(|id| this.convs.get(&id)).is_some_and(|c| !c.tail);
+                    if this.p.far != far {
+                        this.p.far = far;
+                        cx.notify();
+                    }
                 });
-            }
+            });
         });
         self.cmd(Cmd::Open(id));
+        self.cmd(Cmd::Pins(id));
+        if self.side.is_some() {
+            self.side = None;
+            self.toggle_profile(cx);
+        } else if id < 0 {
+            self.cmd(Cmd::Profile(id, false)); // for the number of members
+        }
+        let draft = self.chat(id).map(|c| c.draft.clone()).unwrap_or_default();
         self.compose.update(cx, |s, cx| {
-            s.set_value("", window, cx);
+            s.set_value(draft, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -599,9 +859,20 @@ impl Strizh {
         }
     }
 
+    fn load_newer(&mut self) {
+        if let Some(id) = self.open
+            && let Some(conv) = self.convs.get_mut(&id)
+            && !conv.loading
+            && !conv.tail
+            && let Some(last) = conv.messages.iter().map(|m| m.id).max()
+        {
+            conv.loading = true;
+            self.cmd(Cmd::Newer(id, last));
+        }
+    }
+
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.compose.read(cx).value().trim().to_string();
-        let Some(id) = self.open else { return };
         if !self.x.attached.is_empty() {
             if text.encode_utf16().count() > 1024 {
                 return self.fail("Подпись к файлу длиннее 1024 знаков".into(), cx);
@@ -619,8 +890,18 @@ impl Strizh {
             return self.fail("Сообщение длиннее 4096 знаков. Раздели его на части".into(), cx);
         }
         self.compose.update(cx, |s, cx| s.set_value("", window, cx));
+        self.send_text(text, cx);
+    }
+
+    pub fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(id) = self.open else { return };
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+            c.draft.clear(); // Telegram drops its copy together with sending
+        }
         self.temp -= 1;
-        let mut message = crate::demo::message(self.temp, true, &text, chrono::Utc::now().timestamp());
+        let (shown, styles) = marks(&text);
+        let mut message = crate::demo::message(self.temp, true, &shown, now());
+        message.styles = styles;
         message.reply_to = self.reply.take();
         message.sending = Sending::Pending;
         let reply_to = message.reply_to;
@@ -630,7 +911,12 @@ impl Strizh {
     }
 
     pub fn show_pending(&mut self, chat: i64, message: Msg) {
+        self.p.news = None;
         if let Some(conv) = self.convs.get_mut(&chat) {
+            if !conv.tail {
+                (conv.tail, conv.loading) = (true, true); // back to the end of the chat
+                let _ = self.cmds.send(Cmd::Open(chat));
+            }
             conv.messages.push(message);
             let n = conv.messages.len();
             self.list.splice(n - 1..n - 1, 1);
@@ -656,6 +942,7 @@ impl Strizh {
 
     fn search_changed(&mut self, cx: &mut Context<Self>) {
         self.found.clear();
+        self.p.hits.clear();
         let query = self.search.read(cx).value().trim().to_string();
         if query.chars().count() >= 3 && self.auth == Auth::Ready {
             cx.spawn(async move |this, cx| {
@@ -672,14 +959,23 @@ impl Strizh {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.x.camera.is_some() {
+        if self.p.show.is_some() {
+            self.close_story(window, cx);
+        } else if self.p.ask.take().is_some() || self.p.editor.take().is_some() {
+        } else if self.x.camera.is_some() {
             self.stop_camera(window, cx);
         } else if self.x.deleting.take().is_some() {
         } else if self.x.viewer.take().is_some() || self.x.panel.take().is_some() {
             // one step at a time
+        } else if self.p.search.take().is_some() {
+            self.compose.update(cx, |s, cx| s.focus(window, cx));
+        } else if !self.p.chosen.is_empty() {
+            self.p.chosen.clear();
         } else if !self.drop_action(window, cx) {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
             self.found.clear();
+            self.p.hits.clear();
+            self.side = None;
             self.compose.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
@@ -756,8 +1052,8 @@ impl Strizh {
                 }
             }
             wait(cx, 1000).await;
-            for (step, name) in ["round", "media", "album", "emoji", "stickers", "gifs", "attached", "viewer", "end", "menu", "reacted", "camera", "full-menu", "picker", "comment", "forwarded", "edit", "edited", "delete", "folder"].into_iter().enumerate() {
-                if step < std::env::var("STRIZH_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0) {
+            for (step, name) in ["round", "media", "album", "emoji", "stickers", "gifs", "attached", "viewer", "end", "menu", "reacted", "camera", "full-menu", "picker", "comment", "forwarded", "edit", "edited", "delete", "folder", "extras", "extras-end", "voted", "profile", "people", "files", "search", "past", "back", "choose", "chat-menu", "ask", "new-folder", "new-group", "story", "story-video", "found", "narrow"].into_iter().enumerate() {
+                if step < std::env::var("STRIZH_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0) || step > std::env::var("STRIZH_TO").ok().and_then(|n| n.parse().ok()).unwrap_or(99) {
                     continue;
                 }
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -814,6 +1110,65 @@ impl Strizh {
                             this.x.deleting = None;
                             this.x.folder = Some(3);
                         }
+                        20 => {
+                            (this.x.folder, this.x.forward) = (None, None);
+                            let chat = this.chats.iter().find(|c| c.id == 4).cloned().unwrap();
+                            this.open_chat(chat, window, cx);
+                            this.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(0.) });
+                        }
+                        21 => this.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(0.) }),
+                        22 => {
+                            let key = this.convs[&4].messages.iter().find_map(|m| m.buttons.first()).unwrap()[0].clone();
+                            this.press(5204, &key, window, cx);
+                            this.cmd(Cmd::Vote { chat: 4, id: 5201, options: vec![vec![1]] });
+                            this.list.scroll_to(ListOffset { item_ix: 22, offset_in_item: px(0.) });
+                        }
+                        23 => this.toggle_profile(cx),
+                        24 => this.show_shared(None, cx),
+                        25 => this.show_shared(Some(Shared::Files), cx),
+                        26 => {
+                            this.side = None;
+                            let chat = this.chats.iter().find(|c| c.id == 6).cloned().unwrap();
+                            this.open_chat(chat, window, cx);
+                            this.start_search(window, cx);
+                            this.look.update(cx, |s, cx| s.set_value("палатку", window, cx));
+                            this.search_step(false, cx);
+                        }
+                        27 => {
+                            this.p.search = None;
+                            this.jump(1500, cx);
+                        }
+                        28 => this.to_end(cx),
+                        29 => {
+                            let ids: Vec<i32> = this.convs[&6].messages.iter().rev().take(3).map(|m| m.id).collect();
+                            this.choose(&ids, cx);
+                        }
+                        30 => this.p.chosen.clear(),
+                        31 => {
+                            let chat = this.chat(6).cloned().unwrap();
+                            this.p.ask = Some(this.ask_leave(&chat));
+                        }
+                        32 => {
+                            this.p.ask = None;
+                            let f = this.x.folders[0].clone();
+                            this.edit_folder(f, false, window, cx);
+                        }
+                        33 => this.edit_folder(Folder::default(), true, window, cx),
+                        34 => {
+                            this.p.editor = None;
+                            this.show_story(0, 0, window, cx);
+                        }
+                        35 => this.show_story(1, 0, window, cx),
+                        36 => {
+                            this.close_story(window, cx);
+                            this.search.update(cx, |s, cx| s.set_value("палатку", window, cx));
+                            this.search_changed(cx);
+                        }
+                        37 => {
+                            this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                            window.resize(size(px(760.), px(720.)));
+                            this.toggle_profile(cx);
+                        }
                         11 => {
                             let bytes = [0xd0, 0x90, 0x60, 0xff].repeat(400 * 400);
                             let image = image::RgbaImage::from_raw(400, 400, bytes).unwrap();
@@ -839,6 +1194,8 @@ impl Strizh {
                     9 => click(window, cx, MouseButton::Right, 440., 170.),
                     10 => click(window, cx, MouseButton::Left, 465., 200.),
                     12 => click(window, cx, MouseButton::Right, 950., 560.),
+                    30 => click(window, cx, MouseButton::Right, 150., 330.),
+                    31 => click(window, cx, MouseButton::Left, 700., 20.),
                     _ => {}
                 });
                 wait(cx, 600).await;
@@ -878,7 +1235,20 @@ impl Strizh {
             (true, false) => Some("Ничего не нашлось"),
             _ => None,
         };
-        let count = shown.len();
+        let chats = shown.len();
+        let hits = if query.is_empty() { vec![] } else { self.p.hits.clone() };
+        let count = chats + hits.len();
+        let empty = empty.filter(|_| hits.is_empty());
+        let this = cx.weak_entity();
+        let new = Button::new("new").ghost().child(icon("plus", 18., DIM)).dropdown_menu(move |menu, _, _| {
+            let (group, folder) = (this.clone(), this.clone());
+            menu.item(PopupMenuItem::new("Новая группа").on_click(move |_, window, cx| {
+                let _ = group.update(cx, |this, cx| this.edit_folder(Folder::default(), true, window, cx));
+            }))
+            .item(PopupMenuItem::new("Новая папка").on_click(move |_, window, cx| {
+                let _ = folder.update(cx, |this, cx| this.edit_folder(Folder::default(), false, window, cx));
+            }))
+        });
         div()
             .w(px(320.))
             .flex_none()
@@ -888,7 +1258,18 @@ impl Strizh {
             .bg(rgb(SIDE))
             .border_r_1()
             .border_color(rgb(LINE))
-            .child(div().pt(px(38.)).px_3().pb_2().child(Input::new(&self.search).cleanable(true)))
+            .child(
+                div()
+                    .pt(px(38.))
+                    .px_3()
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.search).cleanable(true)))
+                    .child(new),
+            )
+            .children(query.is_empty().then(|| self.stories_row(cx)).flatten())
             .children(query.is_empty().then(|| self.folder_tabs(cx)).flatten())
             .when_some(empty, |d, text| d.child(div().p_4().text_sm().text_color(rgb(DIM)).child(text)))
             .child(
@@ -896,7 +1277,16 @@ impl Strizh {
                     "chats",
                     count,
                     cx.processor(move |this, range: Range<usize>, _, cx| {
-                        range.map(|ix| this.chat_row(&shown[ix], cx)).collect::<Vec<_>>()
+                        range
+                            .map(|ix| match shown.get(ix) {
+                                Some(chat) => this.chat_row(chat, None, cx),
+                                None => {
+                                    let (id, m) = &hits[ix - chats];
+                                    let chat = this.chat(*id).cloned();
+                                    chat.map_or(div().h(px(ROW)).into_any_element(), |c| this.chat_row(&c, Some(m), cx))
+                                }
+                            })
+                            .collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.chat_scroll)
@@ -904,15 +1294,29 @@ impl Strizh {
             )
     }
 
-    fn chat_row(&mut self, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.open == Some(chat.id);
+    /// A chat, or a message found in it.
+    fn chat_row(&mut self, chat: &Chat, hit: Option<&Msg>, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.open == Some(chat.id) && hit.is_none();
+        let found = hit.map(|m| m.id);
         if chat.avatar.is_none() && chat.has_avatar && self.auth == Auth::Ready && self.asked.insert(chat.id) {
             self.cmd(Cmd::Avatar(chat.id));
         }
-        let (time, preview) = chat.last.as_ref().map(|m| (short_date(m.date), preview(chat, m))).unwrap_or_default();
+        let (time, preview) = hit.or(chat.last.as_ref()).map(|m| (short_date(m.date), preview(chat, m))).unwrap_or_default();
+        let typing = self.typing_text(chat).filter(|_| hit.is_none());
+        let draft = (!active && hit.is_none() && !chat.draft.is_empty()).then(|| chat.draft.clone());
+        let color = if active { TEXT } else { DIM };
+        let line = match (typing, draft) {
+            (Some(text), _) => div().text_color(rgb(if active { TEXT } else { BLUE })).child(text),
+            (_, Some(text)) => div().flex().gap_1().text_color(rgb(color)).child(div().text_color(rgb(RED)).child("Черновик:")).child(div().min_w_0().truncate().child(text)),
+            _ => div().text_color(rgb(color)).child(preview),
+        };
         let clicked = chat.clone();
-        div()
-            .id(("chat", chat.id as u64))
+        let menu = self.chat_menu(chat, cx);
+        let row = div()
+            .id(match found {
+                Some(id) => ElementId::from(SharedString::from(format!("hit {} {id}", chat.id))),
+                None => ("chat", chat.id as u64).into(),
+            })
             .h(px(ROW))
             .w_full()
             .px_3()
@@ -922,8 +1326,15 @@ impl Strizh {
             .when(active, |d| d.bg(rgb(ACTIVE)))
             .when(!active, |d| d.hover(|s| s.bg(rgb(HOVER))))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.open_chat(clicked.clone(), window, cx)))
-            .child(avatar(chat, 44.))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_chat(clicked.clone(), window, cx);
+                if let Some(id) = found {
+                    this.jump(id, cx);
+                }
+            }))
+            .child(div().relative().flex_none().child(avatar(chat, 44.)).when(online(chat.seen), |d| {
+                d.child(div().absolute().right(px(0.)).bottom(px(0.)).size(px(12.)).rounded_full().border_2().border_color(rgb(if active { ACTIVE } else { SIDE })).bg(rgb(0x7fd18b)))
+            }))
             .child(
                 div()
                     .flex_1()
@@ -936,7 +1347,9 @@ impl Strizh {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(chat.name.clone()))
+                            .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(chat.name.clone()))
+                            .when(chat.muted, |d| d.child(icon("bell-off", 12., DIM)))
+                            .child(div().flex_1())
                             .child(div().text_xs().text_color(rgb(DIM)).child(time)),
                     )
                     .child(
@@ -944,8 +1357,9 @@ impl Strizh {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(rgb(if active { TEXT } else { DIM })).child(preview))
-                            .when(chat.unread > 0, |d| {
+                            .child(line.flex_1().min_w_0().truncate().text_sm())
+                            .when(chat.pinned && chat.unread == 0 && !chat.marked && hit.is_none(), |d| d.child(icon("pin", 13., DIM)))
+                            .when((chat.unread > 0 || chat.marked) && hit.is_none(), |d| {
                                 d.child(
                                     div()
                                         .px_1p5()
@@ -959,12 +1373,16 @@ impl Strizh {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .bg(rgb(if chat.muted { 0x4a586c } else { BLUE }))
                                         .text_color(rgb(if chat.muted { TEXT } else { BG }))
-                                        .child(if chat.unread > 999 { "999+".into() } else { chat.unread.to_string() }),
+                                        .child(match chat.unread {
+                                            0 => String::new(),
+                                            1000.. => "999+".into(),
+                                            n => n.to_string(),
+                                        }),
                                 )
                             }),
                     ),
-            )
-            .into_any_element()
+            );
+        if found.is_some() { row.into_any_element() } else { with_menu(row, menu) }
     }
 
     fn conversation(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -980,13 +1398,7 @@ impl Strizh {
         };
         let conv = &self.convs[&chat.id];
         let empty = conv.messages.is_empty().then_some(if conv.loading { "Загружаю" } else { "Тут пока пусто" });
-        let about = match chat.kind {
-            _ if chat.me => "заметки для себя",
-            Kind::User => "личный чат",
-            Kind::Bot => "бот",
-            Kind::Group => "группа",
-            Kind::Channel => "канал",
-        };
+        let (about, about_color) = self.status(&chat);
         let text_of = |id: i32| conv.messages.iter().find(|m| m.id == id).map(|m| m.preview()).unwrap_or_default();
         let action = match (&self.x.editing, &self.x.forward, &self.reply) {
             (Some(id), ..) => Some(("Правка", text_of(*id))),
@@ -1001,6 +1413,9 @@ impl Strizh {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach(paths.paths().to_vec(), cx)))
             .child(
                 div()
+                    .id("header")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_profile(cx)))
                     .h(px(56.))
                     .flex_none()
                     .px_4()
@@ -1012,11 +1427,18 @@ impl Strizh {
                     .child(avatar(&chat, 34.))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(chat.name.clone()))
-                            .child(div().text_xs().text_color(rgb(DIM)).child(about)),
-                    ),
+                            .child(div().truncate().text_xs().text_color(rgb(about_color)).child(about)),
+                    )
+                    .child(round_button("find", "search").on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.start_search(window, cx);
+                    }))),
             )
+            .children(self.search_bar(cx))
+            .children(self.pin_bar(cx))
             .child(
                 div()
                     .flex_1()
@@ -1028,6 +1450,18 @@ impl Strizh {
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().text_sm().text_color(rgb(DIM)).child(text))
                     })
                     .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.message(ix, window, cx))).size_full())
+                    .when(self.p.far && self.x.panel.is_none(), |d| {
+                        d.child(
+                            round_button("to-end", "chevron-down")
+                                .absolute()
+                                .right(px(16.))
+                                .bottom(px(12.))
+                                .bg(rgb(SIDE))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .on_click(cx.listener(|this, _, _, cx| this.to_end(cx))),
+                        )
+                    })
                     .when_some(self.x.panel.filter(|_| chat.can_write), |d, tab| d.child(self.panel(tab, cx)))
                     .when_some(self.filming(), |d, (frame, secs)| d.child(self.finder(frame, secs))),
             )
@@ -1047,12 +1481,14 @@ impl Strizh {
                         }))),
                 )
             })
-            .child(if chat.can_write {
+            .child(if !self.p.chosen.is_empty() {
+                self.chosen_bar(cx)
+            } else if chat.can_write && !chat.outside {
                 let field = Textarea::new(&self.compose).into_any_element();
                 let empty = self.compose.read(cx).value().trim().is_empty();
-                div().capture_action(cx.listener(Self::paste)).child(self.composer(field, empty, cx))
+                div().capture_action(cx.listener(Self::paste)).child(self.composer(field, empty, cx)).children(self.keyboard(cx))
             } else {
-                div().p_4().text_sm().text_color(rgb(DIM)).child("Здесь можно только читать")
+                self.bottom_button(&chat, cx)
             })
             .into_any_element()
     }
@@ -1072,7 +1508,13 @@ impl Strizh {
         let before = ix.checked_sub(1).map(|i| &conv.messages[i]);
         let day = before.is_none_or(|b| day_of(b.date) != day_of(m.date)).then(|| long_date(m.date));
         let first = day.is_some() || before.is_none_or(|b| b.sender_id != m.sender_id || b.out != m.out || b.service || m.date - b.date > 600);
+        let news = self.p.news == Some(m.id);
         let head = |d: Div| {
+            let d = if news {
+                d.child(div().w_full().my_2().py_1().flex().justify_center().bg(rgb(SIDE)).text_xs().text_color(rgb(BLUE)).child("Новые сообщения"))
+            } else {
+                d
+            };
             d.when_some(day, |d, text| {
                 d.child(div().w_full().py_3().flex().justify_center().child(pill(text)))
             })
@@ -1081,7 +1523,7 @@ impl Strizh {
             return head(div().w_full()).child(div().w_full().py_1().flex().justify_center().child(pill(m.text.clone()))).into_any_element();
         }
         let sender = (first && !m.out && chat.kind == Kind::Group).then(|| m.sender.clone()).flatten();
-        let reply = m.reply_to.map(|id| conv.messages.iter().find(|x| x.id == id).map_or("Сообщение выше".to_string(), |x| x.preview()));
+        let reply = m.reply_to.map(|id| (id, conv.messages.iter().find(|x| x.id == id).map_or("Сообщение выше".to_string(), |x| x.preview())));
         let state = match (&m.sending, m.out && !chat.me && chat.kind != Kind::Channel) {
             (Sending::Pending, _) => " · отправляю",
             (Sending::Failed, _) => " · не ушло",
@@ -1090,7 +1532,8 @@ impl Strizh {
             _ => "",
         };
         let time = Local.timestamp_opt(m.date, 0).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default();
-        let foot = format!("{}{time}{state}", if m.edited { "изменено " } else { "" });
+        let views = m.views.map(|n| format!("{} просм. · ", short_count(n))).unwrap_or_default();
+        let foot = format!("{views}{}{time}{state}", if m.edited { "изменено " } else { "" });
         let (id, text, media) = (m.id, words.text.clone(), m.media.clone());
         let shots: Vec<_> = group.iter().map(|m| (m.photo.clone(), m.file.clone())).collect();
         // In an album they belong to one of the pictures.
@@ -1099,10 +1542,19 @@ impl Strizh {
         let whole = m.preview();
         let origin = m.forwarded.as_ref().map(|o| if o.name.is_empty() { "Переслано".to_string() } else { format!("Переслано от {}", o.name) });
         let own_text = m.file.as_ref().is_none_or(|f| !matches!(f.kind, FileKind::Sticker | FileKind::Round));
-        let editable = (m.out && m.id > 0 && m.forwarded.is_none() && !words.text.is_empty() && own_text).then_some(words.id);
+        let editable = (m.out && m.id > 0 && m.forwarded.is_none() && !words.text.is_empty() && own_text && m.poll.is_none()).then_some(words.id);
         let failed = m.sending == Sending::Failed;
         let (out, person) = (m.out, PEOPLE[m.sender_id.unsigned_abs() as usize % PEOPLE.len()]);
-        let body = (!text.is_empty()).then(|| rich_text(id, &text, &words.styles));
+        let (poll, card, keys) = (m.poll.clone(), words.card.clone(), m.buttons.clone());
+        let big = card.is_none() && shots.iter().all(|(p, f)| p.is_none() && f.is_none()) && words.styles.is_empty() && only_emoji(&text);
+        let body = (!text.is_empty()).then(|| rich_text(id, &text, &words.styles, cx.weak_entity()));
+        let link = chat.username.as_ref().filter(|_| own_numbers(chat.id) && id > 0).map(|name| format!("https://t.me/{name}/{id}"));
+        let pinned = self.p.pins.iter().any(|p| p.id == id);
+        // In groups there is a face next to the last words of each person.
+        let face = (chat.kind == Kind::Group && !m.out).then(|| {
+            first.then(|| self.chat(m.sender_id).cloned().unwrap_or_else(|| crate::demo::nobody(m.sender_id, m.sender.as_deref().unwrap_or(""))))
+        });
+        let who = m.sender_id;
 
         let bare = matches!(shots.as_slice(), [(_, Some(f))] if matches!(f.kind, FileKind::Sticker | FileKind::Round));
         let picture = match shots.as_slice() {
@@ -1111,7 +1563,7 @@ impl Strizh {
                 Some(self.picture(p, p.w as f32 * scale, p.h as f32 * scale, cx).into_any_element())
             }
             [(None, Some(f))] => Some(match f.kind {
-                FileKind::Sticker => self.sticker(f, 180.).into_any_element(),
+                FileKind::Sticker => self.sticker(f, 180., window, cx).into_any_element(),
                 FileKind::Round => self.moving(f, ROUND, ROUND, window, cx).into_any_element(),
                 FileKind::Video | FileKind::Gif => {
                     let (w, h) = fit(f.w, f.h, PHOTO);
@@ -1136,6 +1588,12 @@ impl Strizh {
             }
         };
         let ids: Vec<i32> = group_ids;
+        let (choosing, chosen) = (!self.p.chosen.is_empty(), self.p.chosen.contains(&id));
+        let flash = self.p.flash == Some(id);
+        let page = card.map(|c| self.page(id, &c, cx));
+        let poll = poll.map(|p| self.poll(id, &p, cx));
+        let keys = (!keys.is_empty()).then(|| self.keys(id, &keys, cx));
+        let (tap, pick) = (ids.clone(), ids.clone());
         let has_picture = picture.is_some();
         let reactions = (!liked.1.is_empty()).then(|| self.reactions(liked.0, &liked.1, cx));
         let tops: Vec<String> = if id > 0 { self.x.tops.iter().take(12).cloned().collect() } else { vec![] };
@@ -1150,14 +1608,29 @@ impl Strizh {
             .flex_col()
             .gap_1()
             .text_sm()
-            .when_some(sender, |d, name| d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(person)).child(name)))
+            .when_some(sender, |d, name| {
+                d.child(
+                    div()
+                        .id("sender")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(person))
+                        .cursor_pointer()
+                        .child(name)
+                        .on_click(cx.listener(move |this, _, window, cx| this.follow(&Press::Chat(who), window, cx))),
+                )
+            })
             .when_some(origin, |d, text| d.child(div().text_xs().text_color(rgb(BLUE)).truncate().child(text)))
-            .when_some(reply, |d, text| {
-                d.child(div().pl_2().border_l_2().border_color(rgb(BLUE)).text_color(rgb(DIM)).truncate().child(text))
+            .when_some(reply, |d, (to, text)| {
+                let go = cx.listener(move |this, _, _, cx| this.jump(to, cx));
+                d.child(div().id("reply").cursor_pointer().on_click(go).pl_2().border_l_2().border_color(rgb(BLUE)).text_color(rgb(DIM)).truncate().child(text))
             })
             .children(picture)
-            .when_some(media.filter(|_| !has_picture), |d, label| d.child(div().text_color(rgb(BLUE)).child(label)))
-            .children(body)
+            .when_some(media.filter(|_| !has_picture && poll.is_none() && page.is_none()), |d, label| d.child(div().text_color(rgb(BLUE)).child(label)))
+            .children(body.map(|b| div().when(big, |d| d.text_size(px(40.)).line_height(px(48.))).child(b)))
+            .children(poll)
+            .children(page)
+            .children(keys)
             .children(reactions)
             .child(div().text_xs().text_color(rgb(if failed { RED } else { DIM })).flex().justify_end().child(foot))
             .context_menu(move |menu, _, _| {
@@ -1214,6 +1687,23 @@ impl Strizh {
                     })),
                     None => menu,
                 };
+                let (pins, choose) = (last.clone(), last.clone());
+                let chosen = pick.clone();
+                let menu = match link.clone() {
+                    Some(link) => menu.item(PopupMenuItem::new("Скопировать ссылку").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link.clone())))),
+                    None => menu,
+                };
+                let menu = menu
+                    .item(PopupMenuItem::new(if pinned { "Открепить" } else { "Закрепить" }).on_click(move |_, _, cx| {
+                        let _ = pins.update(cx, |this, _| {
+                            if let Some(chat) = this.open {
+                                this.cmd(Cmd::Pin { chat, id, on: !pinned });
+                            }
+                        });
+                    }))
+                    .item(PopupMenuItem::new("Выбрать").on_click(move |_, _, cx| {
+                        let _ = choose.update(cx, |this, cx| this.choose(&chosen, cx));
+                    }));
                 let ids = ids.clone();
                 menu.separator().item(PopupMenuItem::new("Удалить").on_click(move |_, _, cx| {
                     let _ = last.update(cx, |this, cx| {
@@ -1223,11 +1713,29 @@ impl Strizh {
                 }))
             });
         head(div().w_full())
-            .child(div().w_full().px_4().pt(px(if first { 8. } else { 2. })).flex().when(out, |d| d.justify_end()).child(bubble))
+            .child(
+                div()
+                    .id(("line", id as u32 as u64))
+                    .relative()
+                    .w_full()
+                    .px_4()
+                    .pt(px(if first { 8. } else { 2. }))
+                    .flex()
+                    .gap_2()
+                    .when(flash || chosen, |d| d.bg(rgba(0x8fb8ff22)))
+                    .when(choosing, |d| d.child(div().pt_2().child(icon(if chosen { "circle-check" } else { "circle" }, 18., if chosen { BLUE } else { DIM }))))
+                    .when(out, |d| d.child(div().flex_1()))
+                    .when_some(face, |d, face| {
+                        d.child(div().w(px(32.)).flex_none().when_some(face, |d, c| d.child(avatar(&c, 32.))))
+                    })
+                    .child(bubble)
+                    // While messages are being chosen a click anywhere on the line chooses it.
+                    .when(choosing, |d| d.child(div().id("choose").absolute().inset_0().occlude().cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.choose(&tap, cx))))),
+            )
             .into_any_element()
     }
 
-    fn picture(&mut self, photo: &Photo, w: f32, h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn picture(&mut self, photo: &Photo, w: f32, h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let path = self.store.photo(photo.id);
         let ready = path.exists();
         if !ready && self.auth == Auth::Ready && self.asked.insert(photo.id) {
@@ -1303,7 +1811,12 @@ impl Render for Strizh {
             .map(|d| {
                 if ready {
                     let side = self.sidebar(cx);
-                    d.flex().child(side).child(div().flex_1().min_w_0().h_full().child(self.conversation(cx)))
+                    let open = self.side.and_then(|id| self.chat(id)).cloned();
+                    // In a narrow window the profile lies over the conversation.
+                    let over = window.viewport_size().width < px(1000.);
+                    let profile = open.map(|c| self.profile(&c, window, cx).into_any_element());
+                    let profile = profile.map(|p| if over { div().absolute().top_0().right_0().h_full().occlude().child(p) } else { div().flex_none().h_full().child(p) });
+                    d.flex().child(side).child(div().flex_1().min_w_0().h_full().child(self.conversation(cx))).children(profile)
                 } else {
                     d.child(self.sign_in_screen(cx))
                 }
@@ -1311,6 +1824,16 @@ impl Render for Strizh {
             .when(self.x.picking, |d| d.child(self.picker(cx)))
             .when_some(self.x.deleting.clone(), |d, ids| d.child(self.confirm_delete(ids, cx)))
             .when_some(self.x.viewer.clone(), |d, path| d.child(self.viewer(path, cx)))
+            .children(self.editor(cx))
+            .children(self.story(window, cx))
+            .when_some(self.p.ask.clone(), |d, ask| d.child(self.question(ask, cx)))
+            .when_some(self.p.answer.clone(), |d, text| {
+                d.child(
+                    div().absolute().bottom(px(80.)).left_0().right_0().flex().justify_center().child(
+                        div().max_w(px(460.)).px_4().py_2().rounded_lg().bg(rgb(BUBBLE)).border_1().border_color(rgb(LINE)).text_sm().child(text),
+                    ),
+                )
+            })
             .when_some(self.error.clone(), |d, text| {
                 d.child(
                     div().absolute().bottom(px(80.)).left_0().right_0().flex().justify_center().child(
@@ -1385,7 +1908,7 @@ fn pieces(len: usize, styles: &[(usize, usize, Style)]) -> Vec<(Range<usize>, Ve
         .collect()
 }
 
-fn rich_text(id: i32, text: &str, styles: &[(usize, usize, Style)]) -> AnyElement {
+fn rich_text(id: i32, text: &str, styles: &[(usize, usize, Style)], window: WeakEntity<Strizh>) -> AnyElement {
     if styles.is_empty() {
         return div().child(text.to_string()).into_any_element();
     }
@@ -1416,16 +1939,14 @@ fn rich_text(id: i32, text: &str, styles: &[(usize, usize, Style)]) -> AnyElemen
     let text = StyledText::new(text.to_string()).with_highlights(highlights);
     let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
     InteractiveText::new(("text", id as u32 as u64), text)
-        .on_click(ranges, move |ix, _, cx| {
-            if let Some(url) = web_link(&urls[ix]) {
-                cx.open_url(&url);
-            }
+        .on_click(ranges, move |ix, w, cx| {
+            let _ = window.update(cx, |this, cx| this.follow(&Press::Url(urls[ix].clone()), w, cx));
         })
         .into_any_element()
 }
 
 /// Only web pages are opened: a message must not be able to start another program.
-fn web_link(url: &str) -> Option<String> {
+pub fn web_link(url: &str) -> Option<String> {
     let low = url.to_lowercase();
     if low.starts_with("https://") || low.starts_with("http://") {
         return Some(url.into());
@@ -1454,6 +1975,12 @@ fn long_date(date: i64) -> String {
         _ if d.year() == now.year() => format!("{} {}", d.day(), MONTHS[d.month0() as usize]),
         _ => format!("{} {} {}", d.day(), MONTHS[d.month0() as usize], d.year()),
     }
+}
+
+/// The day and the time, for statuses and lists of files.
+pub fn when(date: i64) -> String {
+    let time = Local.timestamp_opt(date, 0).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default();
+    format!("{} в {time}", long_date(date).to_lowercase())
 }
 
 fn short_date(date: i64) -> String {

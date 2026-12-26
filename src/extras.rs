@@ -4,6 +4,7 @@ use crate::backend::{Cmd, Event, is_photo};
 use crate::camera::{self, Camera};
 use crate::media::{Recorder, Sound, Video, shrink};
 use crate::model::*;
+use crate::motion::Motion;
 use crate::ui::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, Paste};
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MOVING: usize = 12;
+const STICKERS: usize = 24;
 const EMOJI_ROW: usize = 9;
 const PANEL: f32 = 396.;
 
@@ -47,6 +49,8 @@ pub struct Extras {
     pub stickers: Vec<(String, Vec<File>)>,
     pub gifs: Vec<File>,
     pub videos: HashMap<i64, Video>,
+    /// Living stickers by file and size.
+    pub motions: HashMap<(i64, u32), Motion>,
     pub sound: Option<(Sound, bool)>,
     pub loading: HashSet<i64>,
     /// Played or saved as soon as the file arrives.
@@ -68,7 +72,7 @@ pub fn icon(name: &str, size: f32, color: u32) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none().text_color(rgb(color))
 }
 
-fn round_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
+pub fn round_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(36.))
@@ -163,6 +167,24 @@ impl Strizh {
         for id in gone {
             self.stop_video(id, window, cx);
         }
+        let mut old = vec![];
+        self.x.motions.retain(|_, m| {
+            if !self.active {
+                m.seen = Instant::now(); // they rest as well
+                return true;
+            }
+            let (last, new) = m.tick();
+            draw |= new;
+            old.extend(last);
+            let stays = m.seen.elapsed() < Duration::from_secs(1);
+            if !stays {
+                old.extend(m.frame.take());
+            }
+            stays
+        });
+        for frame in old {
+            cx.drop_image(frame, Some(window));
+        }
         if let Some((sound, paused)) = &self.x.sound {
             draw |= !paused && beat.is_multiple_of(3);
             if sound.over(*paused) {
@@ -192,10 +214,13 @@ impl Strizh {
         if draw {
             cx.notify();
         }
-        !self.x.videos.is_empty() || self.x.sound.as_ref().is_some_and(|(_, paused)| !paused) || self.x.recorder.is_some() || self.x.camera.is_some() || self.x.waiting
+        // Behind other windows only what sounds or records goes on; the rest wakes up with the window.
+        let shown = self.active && !(self.x.videos.is_empty() && self.x.motions.is_empty());
+        let moving = shown || self.x.videos.values().any(|v| !v.paused && !v.looped);
+        moving || self.x.sound.as_ref().is_some_and(|(_, paused)| !paused) || self.x.recorder.is_some() || self.x.camera.is_some() || self.x.waiting
     }
 
-    fn stop_video(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn stop_video(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(frame) = self.x.videos.remove(&id).and_then(|mut v| v.frame.take()) {
             cx.drop_image(frame, Some(window));
         }
@@ -204,6 +229,9 @@ impl Strizh {
     pub fn leave_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for id in self.x.videos.keys().copied().collect::<Vec<_>>() {
             self.stop_video(id, window, cx);
+        }
+        for frame in std::mem::take(&mut self.x.motions).into_values().filter_map(|mut m| m.frame.take()) {
+            cx.drop_image(frame, Some(window));
         }
         if let Some(r) = self.x.recorder.take() {
             r.cancel();
@@ -536,11 +564,11 @@ impl Strizh {
         true
     }
 
-    fn card(&self, id: &'static str) -> Stateful<Div> {
+    pub fn card(&self, id: &'static str) -> Stateful<Div> {
         div().id(id).occlude().rounded_xl().bg(rgb(SIDE)).border_1().border_color(rgb(LINE)).shadow_lg().overflow_hidden()
     }
 
-    fn shade(&self, card: impl IntoElement) -> Div {
+    pub fn shade(&self, card: impl IntoElement) -> Div {
         div().absolute().inset_0().occlude().bg(rgba(0x0d1118b0)).flex().items_center().justify_center().child(card)
     }
 
@@ -631,12 +659,12 @@ impl Strizh {
         let chosen = self.x.folder.and_then(|id| self.x.folders.iter().find(|f| f.id == id));
         match (chosen, self.x.folder) {
             (Some(f), _) => {
-                let mut list: Vec<_> = self.chats.iter().filter(|c| f.has(c)).cloned().collect();
+                let mut list: Vec<_> = self.chats.iter().filter(|c| !c.outside && f.has(c)).cloned().collect();
                 list.sort_by_key(|c| (f.place(c), -c.date()));
                 list
             }
             (None, Some(ARCHIVE)) => self.chats.iter().filter(|c| c.archived).cloned().collect(),
-            _ => self.chats.iter().filter(|c| !c.archived).cloned().collect(),
+            _ => self.chats.iter().filter(|c| !c.archived && !c.outside).cloned().collect(),
         }
     }
 
@@ -645,7 +673,7 @@ impl Strizh {
         if self.x.folders.is_empty() && !archive {
             return None;
         }
-        let count = |has: &dyn Fn(&Chat) -> bool| self.chats.iter().filter(|c| c.unread > 0 && !c.muted && has(c)).count();
+        let count = |has: &dyn Fn(&Chat) -> bool| self.chats.iter().filter(|c| (c.unread > 0 || c.marked) && !c.muted && has(c)).count();
         let mut tabs = vec![(None, "Все".to_string(), count(&|c| !c.archived))];
         tabs.extend(self.x.folders.iter().map(|f| (Some(f.id), f.name.clone(), count(&|c| f.has(c)))));
         if archive {
@@ -654,7 +682,8 @@ impl Strizh {
         let row = div().id("folders").w_full().flex_none().px_2().pb_1().flex().gap_1().overflow_x_scroll();
         Some(row.children(tabs.into_iter().enumerate().map(|(n, (id, name, unread))| {
             let on = self.x.folder == id;
-            div()
+            let own = id.and_then(|id| self.x.folders.iter().find(|f| f.id == id));
+            let tab = div()
                 .id(("folder", n))
                 .flex_none()
                 .h(px(28.))
@@ -675,7 +704,11 @@ impl Strizh {
                     this.x.folder = id;
                     this.chat_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
-                }))
+                }));
+            match own {
+                Some(f) => crate::pages::with_menu(tab, self.folder_menu(f, cx)),
+                None => tab.into_any_element(),
+            }
         })))
     }
 
@@ -725,7 +758,7 @@ impl Strizh {
     // ------------------------------------------------------------- drawing
 
     /// The still picture of a file, asked for when it is first seen.
-    fn still(&mut self, f: &File) -> Option<PathBuf> {
+    pub fn still(&mut self, f: &File) -> Option<PathBuf> {
         let (path, whole) = if f.kind == FileKind::Sticker && f.ext == "webp" { (self.store.file(f), true) } else { (self.store.thumb(f.id), false) };
         if path.exists() {
             return Some(path);
@@ -808,9 +841,32 @@ impl Strizh {
             })
     }
 
-    pub fn sticker(&mut self, f: &File, size: f32) -> Div {
+    pub fn sticker(&mut self, f: &File, size: f32, window: &Window, cx: &mut Context<Self>) -> Div {
         let still = self.still(f);
-        div().size(px(size)).flex_none().when_some(still, |d, path| d.child(img(path).size_full().object_fit(ObjectFit::Contain)))
+        let mut frame = None;
+        if f.ext == "tgs" || f.ext == "webm" {
+            let key = (f.id, size as u32 * 2);
+            let path = self.store.file(f);
+            if !self.x.motions.contains_key(&key) && self.x.motions.len() < STICKERS {
+                if path.exists() {
+                    if let Some(m) = Motion::open(&path, key.1) {
+                        self.x.motions.insert(key, m);
+                        self.animate(window, cx);
+                    }
+                } else if self.x.asked.insert((f.id, true)) {
+                    self.cmd(Cmd::File(f.id));
+                }
+            }
+            if let Some(m) = self.x.motions.get_mut(&key) {
+                m.seen = Instant::now();
+                frame = m.frame.clone();
+            }
+        }
+        div().size(px(size)).flex_none().map(|d| match (frame, still) {
+            (Some(frame), _) => d.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            (_, Some(path)) => d.child(img(path).size_full().object_fit(ObjectFit::Contain)),
+            _ => d,
+        })
     }
 
     /// A voice message, a song or any other file: a button and a line about it.
@@ -1066,7 +1122,7 @@ impl Strizh {
                         }
                         Row::Files(files) => div().h(px(height)).flex().children(files.iter().map(|f| {
                             let picture = if f.kind == FileKind::Sticker {
-                                this.sticker(f, height - 12.).into_any_element()
+                                this.sticker(f, height - 12., window, cx).into_any_element()
                             } else {
                                 this.moving(f, width - 6., height - 6., window, cx).into_any_element()
                             };

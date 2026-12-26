@@ -1,5 +1,7 @@
 //! Everything that talks to Telegram. Runs on its own threads, so the window never waits for the network.
 
+mod dialogs;
+
 use crate::model::*;
 use crate::store::{Keys, Store};
 use grammers_client::media::{Attribute, ChatPhoto, Document, Downloadable, InputMedia, Media, PhotoSize};
@@ -61,6 +63,41 @@ pub enum Cmd {
     React { chat: i64, id: i32, emoji: Option<String> },
     /// The reactions this person uses most.
     Tops,
+    /// Messages after this one, when the end of the chat is not loaded.
+    Newer(i64, i32),
+    /// Messages on both sides of this one.
+    Around(i64, i32),
+    /// With the list of members or without it.
+    Profile(i64, bool),
+    Shared { chat: i64, kind: Shared, before: i32 },
+    Find { chat: i64, text: String },
+    Pins(i64),
+    Pin { chat: i64, id: i32, on: bool },
+    Typing(i64),
+    /// Whether the window is in front.
+    Here(bool),
+    Change(i64, Change),
+    Draft { chat: i64, text: String },
+    Folder(Folder),
+    DropFolder(i32),
+    Press { chat: i64, id: i32, data: Vec<u8> },
+    Vote { chat: i64, id: i32, options: Vec<Vec<u8>> },
+    /// Opens a chat by its public name, maybe at a message.
+    Go(String, Option<i32>),
+    Join(i64),
+    Group { title: String, people: Vec<i64> },
+    Stories,
+    StorySeen { chat: i64, id: i32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Pin(bool),
+    Mute(bool),
+    Archive(bool),
+    Unread(bool),
+    Block(bool),
+    Leave,
 }
 
 pub enum Event {
@@ -86,7 +123,25 @@ pub enum Event {
     File { id: i64, ok: bool },
     Stickers(Vec<(String, Vec<File>)>),
     Gifs(Vec<File>),
-    Found { query: String, chats: Vec<Chat> },
+    Found { query: String, chats: Vec<Chat>, messages: Vec<(i64, Msg)> },
+    Newer { chat: i64, messages: Vec<Msg>, end: bool },
+    Around { chat: i64, id: i32, messages: Vec<Msg>, start: bool, end: bool },
+    Profile(Profile),
+    Shared { chat: i64, kind: Shared, messages: Vec<Msg>, more: bool, end: bool },
+    Hits { chat: i64, text: String, messages: Vec<Msg> },
+    Pins { chat: i64, messages: Vec<Msg> },
+    /// The list of pinned messages is out of date.
+    Repinned(i64),
+    Typing { chat: i64, who: String, what: &'static str },
+    Seen { user: i64, seen: Seen },
+    Pinned { chat: i64, on: bool },
+    Marked { chat: i64, on: bool },
+    Draft { chat: i64, text: String },
+    Left(i64),
+    Answer { text: String, url: Option<String> },
+    Poll { poll: Poll, min: bool },
+    Go(Chat, Option<i32>),
+    Stories(Vec<Stories>),
     Error(String),
 }
 
@@ -99,6 +154,8 @@ struct Known {
     thumbs: HashMap<i64, PhotoSize>,
     /// Authors of forwarded messages.
     names: HashMap<i64, String>,
+    /// First names, for "is typing".
+    firsts: HashMap<i64, String>,
     /// Plain emoji that stand for the custom ones.
     customs: HashMap<i64, String>,
     /// Whether people, groups and channels without their own settings are silent.
@@ -282,6 +339,8 @@ impl Net {
             chat.unread = raw.unread_count;
             chat.read_out = raw.read_outbox_max_id;
             chat.muted = muted(&raw.notify_settings).unwrap_or(chat.muted);
+            chat.marked = raw.unread_mark;
+            chat.draft = raw.draft.as_ref().map(dialogs::draft).unwrap_or_default();
             chat.last = dialog.last_message.as_ref().map(|m| self.message(m));
             chats.push(chat);
             if chats.len() == 100 {
@@ -328,6 +387,16 @@ impl Net {
             has_avatar: photo.is_some(),
             contact: matches!(peer, Peer::User(u) if u.contact()),
             archived: false,
+            seen: match peer {
+                Peer::User(u) if !u.is_bot() && !u.is_self() => dialogs::seen(u.status()),
+                _ => Seen::Unknown,
+            },
+            draft: String::new(),
+            marked: false,
+            outside: match peer {
+                Peer::Channel(c) => c.raw.left,
+                _ => false,
+            },
         };
         let mut known = self.known.lock().unwrap();
         if !me {
@@ -373,6 +442,25 @@ impl Net {
             Some(Media::WebPage(_)) | None => None,
             Some(_) => Some("Вложение".into()),
         };
+        let raw = match &m.raw {
+            tl::enums::Message::Message(raw) => Some(raw),
+            _ => None,
+        };
+        let (poll, card, preview) = raw.and_then(|r| r.media.as_ref()).map(dialogs::extras).unwrap_or_default();
+        if let Some(p) = preview.map(grammers_client::media::Photo::from_raw)
+            && let Some((size, w, h)) = best_size(&p.thumbs())
+        {
+            self.known.lock().unwrap().photos.insert(p.id(), size);
+            photo = Some(Photo { id: p.id(), w, h });
+        }
+        if let (Some(id), Some(p)) = (m.sender_id(), m.sender()) {
+            let name = match p {
+                Peer::User(u) => u.first_name().unwrap_or_default().to_string(),
+                p => p.name().unwrap_or_default().to_string(),
+            };
+            self.known.lock().unwrap().firsts.insert(id.bot_api_dialog_id_unchecked(), name);
+        }
+        let (buttons, keyboard) = raw.and_then(|r| r.reply_markup.as_ref()).map(dialogs::keys).unwrap_or_default();
         let service = m.action().is_some();
         let unknown = !service && text.is_empty() && media.is_none();
         Msg {
@@ -407,6 +495,11 @@ impl Net {
                 let name = h.from_name.or_else(|| self.known.lock().unwrap().names.get(&id).cloned());
                 Origin { id, name: name.unwrap_or_default() }
             }),
+            buttons,
+            keyboard,
+            poll,
+            card,
+            views: raw.and_then(|r| r.views),
             sending: Sending::No,
         }
     }
@@ -484,8 +577,9 @@ impl Net {
     }
 
     async fn say(&self, chat: i64, temp: i32, text: String, reply_to: Option<i32>) -> bool {
-        let message = InputMessage::new().text(text).reply_to(reply_to).link_preview(true);
-        let result = self.post(chat, message).await;
+        let (text, styles) = marks(&text);
+        let message = InputMessage::new().fmt_entities(dialogs::entities(&text, &styles)).text(text).reply_to(reply_to).link_preview(true);
+        let result = self.post(chat, message.clear_draft(true)).await;
         let ok = result.is_ok();
         self.sent(chat, temp, result);
         ok
@@ -839,7 +933,7 @@ impl Net {
                     }
                     _ => {}
                 },
-                ref other => self.reacted(other).await,
+                other => self.noticed(other).await,
             },
             _ => {}
         }
@@ -861,6 +955,11 @@ impl Net {
     async fn handle(&self, cmd: Cmd) {
         match cmd {
             Cmd::Phone(_) | Cmd::Code(_) | Cmd::Password(_) => {}
+            cmd @ (Cmd::Newer(..) | Cmd::Around(..) | Cmd::Profile(..) | Cmd::Shared { .. } | Cmd::Find { .. } | Cmd::Pins(_) | Cmd::Pin { .. }
+            | Cmd::Typing(_) | Cmd::Here(_) | Cmd::Change(..) | Cmd::Draft { .. } | Cmd::Folder(_) | Cmd::DropFolder(_) | Cmd::Press { .. }
+            | Cmd::Vote { .. } | Cmd::Go(..) | Cmd::Join(_) | Cmd::Group { .. } | Cmd::Stories | Cmd::StorySeen { .. }) => {
+                self.failed(self.more(cmd).await)
+            }
             Cmd::Open(chat) => self.load(chat, 0).await,
             Cmd::Older(chat, before) => self.load(chat, before).await,
             Cmd::Send { chat, temp, text, reply_to } => {
@@ -972,7 +1071,8 @@ impl Net {
                         }
                     }
                 }
-                self.send(Event::Found { query, chats });
+                let messages = self.everywhere(&query).await;
+                self.send(Event::Found { query, chats, messages });
             }
             Cmd::Avatar(chat) => {
                 let photo = self.known.lock().unwrap().avatars.get(&chat).cloned();
@@ -1171,6 +1271,14 @@ fn explain(error: &str) -> String {
         ("MESSAGE_EDIT_TIME_EXPIRED", "Это сообщение уже поздно менять"),
         ("MESSAGE_AUTHOR_REQUIRED", "Менять можно только свои сообщения"),
         ("MESSAGE_DELETE_FORBIDDEN", "Это сообщение нельзя удалить"),
+        ("CHAT_ADMIN_REQUIRED", "Для этого нужны права администратора"),
+        ("PINNED_DIALOGS_TOO_MUCH", "Закреплено уже слишком много чатов"),
+        ("USERNAME_NOT_OCCUPIED", "Такого имени в Telegram нет"),
+        ("USERNAME_INVALID", "Такого имени в Telegram нет"),
+        ("BOT_RESPONSE_TIMEOUT", "Бот не ответил"),
+        ("INVITE_REQUEST_SENT", "Заявка отправлена. Ждём, когда её примут"),
+        ("CHANNELS_TOO_MUCH", "Ты уже в слишком многих группах и каналах"),
+        ("USERS_TOO_FEW", "Этих людей нельзя добавить в группу"),
         ("PEER_FLOOD", "Telegram ограничил тебе отправку сообщений"),
         ("AUTH_KEY_UNREGISTERED", "Сеанс завершён. Войди заново"),
     ];

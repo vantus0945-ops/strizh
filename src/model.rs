@@ -33,6 +33,28 @@ pub struct Chat {
     pub contact: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub seen: Seen,
+    #[serde(default)]
+    pub draft: String,
+    /// Marked as unread by hand.
+    #[serde(default)]
+    pub marked: bool,
+    /// Found by search, but not joined.
+    #[serde(default)]
+    pub outside: bool,
+}
+
+/// When a person was last seen. Seconds since 1970.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Seen {
+    #[default]
+    Unknown,
+    Online(i64),
+    At(i64),
+    Recently,
+    Week,
+    Month,
 }
 
 impl Chat {
@@ -72,7 +94,7 @@ impl Folder {
         }
         if listed(&self.exclude)
             || (self.skip_muted && c.muted)
-            || (self.skip_read && c.unread == 0)
+            || (self.skip_read && c.unread == 0 && !c.marked)
             || (self.skip_archived && c.archived)
         {
             return false;
@@ -208,6 +230,17 @@ pub struct Msg {
     pub reactions: Vec<Reaction>,
     #[serde(default)]
     pub forwarded: Option<Origin>,
+    #[serde(default)]
+    pub buttons: Vec<Vec<Button>>,
+    /// Buttons instead of the keyboard; an empty list puts them away.
+    #[serde(default)]
+    pub keyboard: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub poll: Option<Poll>,
+    #[serde(default)]
+    pub card: Option<Card>,
+    #[serde(default)]
+    pub views: Option<i32>,
     pub sending: Sending,
 }
 
@@ -221,6 +254,138 @@ impl Msg {
             _ => text,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Press {
+    Url(String),
+    Data(Vec<u8>),
+    Copy(String),
+    Chat(i64),
+    /// Payments, games and web apps stay in the official app.
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Button {
+    pub text: String,
+    pub press: Press,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    pub text: String,
+    pub option: Vec<u8>,
+    pub votes: i32,
+    pub mine: bool,
+    pub right: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Poll {
+    pub id: i64,
+    pub question: String,
+    pub answers: Vec<Answer>,
+    pub total: i32,
+    pub closed: bool,
+    pub many: bool,
+    pub quiz: bool,
+    pub public: bool,
+}
+
+impl Poll {
+    pub fn voted(&self) -> bool {
+        self.answers.iter().any(|a| a.mine)
+    }
+
+    /// New numbers. With `min` Telegram does not say which answer is mine.
+    pub fn count(&mut self, news: &Poll, min: bool) {
+        for a in &mut self.answers {
+            if let Some(n) = news.answers.iter().find(|n| n.option == a.option) {
+                a.votes = n.votes;
+                if !min {
+                    (a.mine, a.right) = (n.mine, n.right);
+                }
+            }
+        }
+        (self.total, self.closed) = (news.total, self.closed || news.closed);
+    }
+}
+
+/// A web page, a contact or a place under the text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub site: String,
+    pub title: String,
+    pub text: String,
+    pub open: Press,
+}
+
+#[derive(Clone, Debug)]
+pub struct Person {
+    pub id: i64,
+    pub name: String,
+    pub role: String,
+    pub seen: Seen,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub chat: i64,
+    pub about: String,
+    pub phone: String,
+    pub username: String,
+    pub birthday: String,
+    pub count: Option<i32>,
+    pub online: Option<i32>,
+    pub blocked: bool,
+    pub people: Vec<Person>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shared {
+    Media,
+    Files,
+    Links,
+    Music,
+    Voices,
+}
+
+/// Stories of one person. Each one looks like a message with a picture or a video.
+#[derive(Clone, Debug)]
+pub struct Stories {
+    pub chat: i64,
+    pub name: String,
+    pub items: Vec<Msg>,
+    pub read: i32,
+}
+
+/// Marks like **bold**, __italic__, ~~struck~~ and `code`, as in the official app.
+pub fn marks(text: &str) -> (String, Vec<(usize, usize, Style)>) {
+    let (mut out, mut styles, mut open) = (String::new(), vec![], vec![]);
+    let mut rest = text;
+    'next: while let Some(c) = rest.chars().next() {
+        for (mark, style) in [("**", Style::Bold), ("__", Style::Italic), ("~~", Style::Strike), ("`", Style::Code)] {
+            let Some(after) = rest.strip_prefix(mark) else { continue };
+            let code = open.iter().any(|(_, s)| *s == Style::Code);
+            if let Some(ix) = open.iter().position(|(_, s)| *s == style) {
+                let (from, style) = open.remove(ix);
+                styles.push((from, out.len(), style));
+                rest = after;
+                continue 'next;
+            }
+            // Opens only when something closes it later and there is text inside.
+            if !code && after.find(mark).is_some_and(|n| !after[..n].trim().is_empty()) {
+                open.push((out.len(), style));
+                rest = after;
+                continue 'next;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    styles.sort_by_key(|(a, b, _)| (*a, std::cmp::Reverse(*b)));
+    (out, styles)
 }
 
 /// The messages shown together with message `ix`. Only pictures and videos make an album.
@@ -350,5 +515,24 @@ mod tests {
         assert!(!f.has(group) && f.has(person));
         let me = Chat { me: true, ..person.clone() };
         assert!(Folder { pinned: vec![0], ..Default::default() }.has(&me));
+    }
+
+    #[test]
+    fn marks_become_styles() {
+        let (text, styles) = marks("вот **жирный** и `код **x**` и 2 ** 3");
+        assert_eq!(text, "вот жирный и код **x** и 2 ** 3");
+        assert_eq!(styles.iter().map(|(a, b, s)| (&text[*a..*b], s.clone())).collect::<Vec<_>>(), [("жирный", Style::Bold), ("код **x**", Style::Code)]);
+        assert_eq!(marks("a__b snake_case __init__").0, "a__b snake_case __init__".replace("__b snake_case __", "b snake_case "));
+        assert_eq!(marks("****").0, "****");
+        assert_eq!(marks("`").0, "`");
+    }
+
+    #[test]
+    fn votes_are_counted() {
+        let answer = |o: u8, votes, mine| Answer { text: "x".into(), option: vec![o], votes, mine, right: false };
+        let poll = |answers, total| Poll { id: 1, question: "?".into(), answers, total, closed: false, many: false, quiz: false, public: false };
+        let mut p = poll(vec![answer(1, 1, true), answer(2, 0, false)], 1);
+        p.count(&poll(vec![answer(2, 4, false), answer(1, 2, false)], 6), true);
+        assert_eq!((p.answers[0].votes, p.answers[0].mine, p.answers[1].votes, p.total), (2, true, 4, 6));
     }
 }

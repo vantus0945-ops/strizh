@@ -32,6 +32,9 @@ block2 = "0.6.2"
 dispatch2 = "0.3.1"
 image = "0.25.10"
 emojis = "0.9.1"
+rasterlottie = { version = "0.3.1", default-features = false }
+flate2 = "1.1.11"
+objc2-video-toolbox = "0.3.2"
 
 [profile.release]
 opt-level = 3
