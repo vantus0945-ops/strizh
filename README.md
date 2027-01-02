@@ -28,7 +28,7 @@ With a real account of 222 chats it takes about 70 MB shortly after launch.
 You need a Mac with Xcode and [Rust](https://rust-lang.org).
 
 ```bash
-git clone https://github.com/vantus0945-ops/strizh
+git clone https://github.com/dolonelinesss/strizh
 cd strizh
 cargo run --release -- --demo
 ```
